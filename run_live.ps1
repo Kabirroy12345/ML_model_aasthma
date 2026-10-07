@@ -6,7 +6,7 @@ Write-Host '==========================================================' -Foregro
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $scriptDir) { $scriptDir = Get-Location }
 
-$pythonExe = Join-Path $scriptDir 'venv\Scripts\python.exe'
+$pythonExe = Join-Path $scriptDir 'venv311\Scripts\python.exe'
 $appPy = Join-Path $scriptDir 'app.py'
 $cloudflared = Join-Path $scriptDir 'cloudflared_win.exe'
 

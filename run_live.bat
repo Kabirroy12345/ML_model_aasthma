@@ -6,7 +6,7 @@ echo ==========================================================
 cd /d "%~dp0"
 
 echo [1/2] Starting Flask Backend in background...
-start "HridyaVayu Backend" /B ".\venv\Scripts\python.exe" app.py
+start "HridyaVayu Backend" /B ".\venv311\Scripts\python.exe" app.py
 
 echo Waiting for Flask to initialize on port 7860...
 timeout /t 4 /nobreak >nul

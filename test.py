@@ -17,10 +17,46 @@ sys.stdout.reconfigure(encoding='utf-8')
 
 import os
 import json
+import time
+import subprocess
 import requests
 from datetime import datetime
 
 BASE_URL = os.environ.get("HRIDYAVAYU_URL", "http://127.0.0.1:7860")
+
+def ensure_server_running():
+    try:
+        res = requests.get(f"{BASE_URL}/", timeout=1.5)
+        if res.status_code == 200:
+            print(f" [INFO] Active HridyaVayu server detected on {BASE_URL}. Connecting directly.")
+            return None
+    except Exception:
+        pass
+
+    print(f" [INFO] No server active on {BASE_URL}. Auto-starting Flask backend in background...")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    app_path = os.path.join(script_dir, "app.py")
+    python_exe = sys.executable
+
+    proc = subprocess.Popen(
+        [python_exe, app_path],
+        cwd=script_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL
+    )
+
+    for i in range(15):
+        time.sleep(1)
+        try:
+            res = requests.get(f"{BASE_URL}/", timeout=1)
+            if res.status_code == 200:
+                print(f" [INFO] HridyaVayu Flask backend is now online and ready for testing! (PID: {proc.pid})")
+                return proc
+        except Exception:
+            continue
+
+    print(" [WARN] Initialization wait expired, attempting test suite...")
+    return proc
 
 def print_header(title):
     print("\n" + "=" * 80)
@@ -321,6 +357,8 @@ def run_full_verification():
     print(" Timestamp:", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     print("#" * 80)
 
+    server_proc = ensure_server_running()
+
     try:
         user_id = test_module_1_data_input_and_preprocessing()
         test_module_2_ensemble_machine_learning_engine()
@@ -345,6 +383,14 @@ def run_full_verification():
         import traceback
         traceback.print_exc()
         return False
+    finally:
+        if server_proc:
+            print(" [INFO] Cleaning up test server background process...")
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=3)
+            except Exception:
+                server_proc.kill()
 
 if __name__ == "__main__":
     success = run_full_verification()

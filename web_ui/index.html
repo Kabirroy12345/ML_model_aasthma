@@ -2609,22 +2609,108 @@
          VIEW 3: CLINICAL TELEMETRY & ADMIN
          ========================================== -->
     <section id="view-admin" class="view-section">
-      <div style="background: white; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 5rem 2.5rem; text-align: center; max-width: 680px; margin: 4rem auto; box-shadow: var(--shadow-sm);">
-        <div style="width: 80px; height: 80px; border-radius: 50%; background: #fffbeb; color: #d97706; display: flex; align-items: center; justify-content: center; font-size: 2.25rem; margin: 0 auto 1.5rem; border: 1px solid #fde68a;">
-          <i class="fa-solid fa-wrench"></i>
+      <div class="portal-header">
+        <div>
+          <h3><i class="fa-solid fa-shield-halved" style="color: var(--primary);"></i> Clinical Telemetry & Population Overview</h3>
+          <p>System-wide patient monitoring, IoT sensor streams, and machine learning architecture benchmarks.</p>
         </div>
-        <div style="display: inline-block; background: #f1f5f9; color: var(--text-muted); font-size: 0.75rem; font-weight: 700; padding: 4px 12px; border-radius: 9999px; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 1rem;">
-          Clinical Portal Notice
-        </div>
-        <h2 style="font-family: 'Outfit', sans-serif; font-size: 2.4rem; font-weight: 800; color: var(--accent); letter-spacing: -0.02em; margin-bottom: 0.85rem;">
-          UNDER MAINTENANCE
-        </h2>
-        <p style="font-size: 0.95rem; color: var(--text-muted); line-height: 1.6; max-width: 520px; margin: 0 auto 2rem;">
-          The Physician & Clinical Telemetry Console is currently undergoing scheduled infrastructure upgrades and electronic health record (EHR / HL7 FHIR) synchronization. Clinical monitoring will resume shortly.
-        </p>
-        <button class="btn-hero-primary" onclick="switchView('landing')">
-          <i class="fa-solid fa-arrow-left"></i> Return to Overview
+        <button class="nav-btn" onclick="loadAdminData()">
+          <i class="fa-solid fa-rotate"></i> Refresh Telemetry
         </button>
+      </div>
+
+      <!-- 4 KPI Cards -->
+      <div class="admin-stats-grid">
+        <div class="stat-card">
+          <div class="stat-card-title">Registered Patients</div>
+          <div class="stat-card-val" id="admin-stat-users">3</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-card-title">Environmental Logs</div>
+          <div class="stat-card-val" id="admin-stat-sensors">18</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-card-title">Clinical Risk Assessments</div>
+          <div class="stat-card-val" id="admin-stat-predictions">24</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-card-title">Population Mean Risk</div>
+          <div class="stat-card-val" id="admin-stat-avg-risk">0.68</div>
+        </div>
+      </div>
+
+      <!-- Model Performance Table -->
+      <div class="data-table-wrapper">
+        <div class="table-title-bar">
+          <h4>Machine Learning Model Architecture & Validation Performance</h4>
+          <span style="font-size: 0.75rem; color: var(--text-muted);">Evaluated on 2,000 Patient Records</span>
+        </div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Model Architecture</th>
+              <th>Category</th>
+              <th>Validation Accuracy</th>
+              <th>F1-Score</th>
+              <th>Clinical Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Logistic Regression</strong></td>
+              <td><span style="background: #f1f5f9; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 600;">Baseline</span></td>
+              <td style="font-family: 'JetBrains Mono'; font-weight: 600;">71.33%</td>
+              <td style="font-family: 'JetBrains Mono';">0.7117</td>
+              <td>Rapid calibrated probability baseline</td>
+            </tr>
+            <tr>
+              <td><strong>Random Forest Classifier</strong></td>
+              <td><span style="background: #ecfdf5; color: #065f46; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 600;">Bagging Ensemble</span></td>
+              <td style="font-family: 'JetBrains Mono'; font-weight: 600;">72.33%</td>
+              <td style="font-family: 'JetBrains Mono';">0.7058</td>
+              <td>Non-linear feature interaction modeling</td>
+            </tr>
+            <tr>
+              <td><strong>Gradient Boosting Classifier</strong></td>
+              <td><span style="background: #fffbeb; color: #92400e; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 600;">Boosting Ensemble</span></td>
+              <td style="font-family: 'JetBrains Mono'; font-weight: 600;">69.67%</td>
+              <td style="font-family: 'JetBrains Mono';">0.6942</td>
+              <td>Targeted error correction for borderline cases</td>
+            </tr>
+            <tr style="background: #f8fafc;">
+              <td><strong style="color: var(--primary-dark);">HridyaVayu Multimodal Ensemble</strong></td>
+              <td><span style="background: var(--primary-light); color: var(--primary-dark); padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 700;">Soft-Voting Collaborative</span></td>
+              <td style="font-family: 'JetBrains Mono'; font-weight: 700; color: var(--primary);">73.00%</td>
+              <td style="font-family: 'JetBrains Mono'; font-weight: 700; color: var(--primary);">0.7234</td>
+              <td>Fused prediction with deterministic GINA safety rails</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Recent Patient Telemetry Log -->
+      <div class="data-table-wrapper">
+        <div class="table-title-bar">
+          <h4>Recent Patient Clinical Assessments</h4>
+          <span style="font-size: 0.75rem; color: var(--text-muted);">Real-time SQLite Feed</span>
+        </div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Patient Name</th>
+              <th>Risk Level</th>
+              <th>Ensemble Score</th>
+              <th>Baseline LR</th>
+              <th>Random Forest</th>
+              <th>Gradient Boost</th>
+              <th>AQI</th>
+            </tr>
+          </thead>
+          <tbody id="admin-records-table">
+            <tr><td colspan="8" style="text-align: center; color: var(--text-muted);">Loading patient records...</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 

@@ -1,0 +1,194 @@
+{
+  "stats": {
+    "total_users": 3,
+    "total_sensors": 166,
+    "total_predictions": 124,
+    "high_risk_alerts": 79,
+    "avg_risk": 0.625
+  },
+  "review1_models": {
+    "baseline_lr": {
+      "accuracy": 71.33,
+      "f1": 0.7117
+    },
+    "random_forest": {
+      "accuracy": 72.33,
+      "f1": 0.7058
+    },
+    "gradient_boosting": {
+      "accuracy": 69.67,
+      "f1": 0.6942
+    },
+    "collaborative_ensemble": {
+      "accuracy": 73.0,
+      "f1": 0.7234
+    }
+  },
+  "recent_predictions": [
+    {
+      "id": 124,
+      "timestamp": "2026-10-08T08:40:15.911513",
+      "patient_name": "Alex Rivera",
+      "risk_level": "Medium",
+      "score": 0.62,
+      "aqi": 85.0,
+      "baseline_score": 0.4778231205138994,
+      "rf_score": 0.541288986505059,
+      "gb_score": 0.5024959804129988
+    },
+    {
+      "id": 123,
+      "timestamp": "2026-10-08T08:02:32.516893",
+      "patient_name": "Marcus Vance",
+      "risk_level": "High",
+      "score": 0.88,
+      "aqi": 80.0,
+      "baseline_score": 0.5003323632286538,
+      "rf_score": 0.5433709554169146,
+      "gb_score": 0.6226040343989347
+    },
+    {
+      "id": 122,
+      "timestamp": "2026-10-08T08:02:32.413237",
+      "patient_name": "Anonymous Patient",
+      "risk_level": "High",
+      "score": 0.9766085437300962,
+      "aqi": 270.0,
+      "baseline_score": 0.9982010448352109,
+      "rf_score": 0.9487903520524996,
+      "gb_score": 0.9936304848551355
+    },
+    {
+      "id": 121,
+      "timestamp": "2026-10-08T08:02:32.328507",
+      "patient_name": "Anonymous Patient",
+      "risk_level": "Low",
+      "score": 0.08484214625028506,
+      "aqi": 25.0,
+      "baseline_score": 0.006847876212356305,
+      "rf_score": 0.20180282669973348,
+      "gb_score": 0.006878600819800983
+    },
+    {
+      "id": 120,
+      "timestamp": "2026-10-08T08:02:32.277620",
+      "patient_name": "Validation Subject Alpha",
+      "risk_level": "Medium",
+      "score": 0.474194051869695,
+      "aqi": 140.0,
+      "baseline_score": 0.4550559991564641,
+      "rf_score": 0.47745694567446023,
+      "gb_score": 0.4805001844215451
+    },
+    {
+      "id": 119,
+      "timestamp": "2026-10-08T08:02:32.208593",
+      "patient_name": "Sarah Connor",
+      "risk_level": "Medium",
+      "score": 0.6437284607187522,
+      "aqi": 135.0,
+      "baseline_score": 0.6649023756121206,
+      "rf_score": 0.6205270422338959,
+      "gb_score": 0.6563429217569244
+    },
+    {
+      "id": 118,
+      "timestamp": "2026-10-08T07:57:16.589413",
+      "patient_name": "Marcus Vance",
+      "risk_level": "High",
+      "score": 0.88,
+      "aqi": 80.0,
+      "baseline_score": 0.5003323632286538,
+      "rf_score": 0.5433709554169146,
+      "gb_score": 0.6226040343989347
+    },
+    {
+      "id": 117,
+      "timestamp": "2026-10-08T07:57:16.453923",
+      "patient_name": "Anonymous Patient",
+      "risk_level": "High",
+      "score": 0.9766085437300962,
+      "aqi": 270.0,
+      "baseline_score": 0.9982010448352109,
+      "rf_score": 0.9487903520524996,
+      "gb_score": 0.9936304848551355
+    },
+    {
+      "id": 116,
+      "timestamp": "2026-10-08T07:57:16.342842",
+      "patient_name": "Anonymous Patient",
+      "risk_level": "Low",
+      "score": 0.08484214625028506,
+      "aqi": 25.0,
+      "baseline_score": 0.006847876212356305,
+      "rf_score": 0.20180282669973348,
+      "gb_score": 0.006878600819800983
+    },
+    {
+      "id": 115,
+      "timestamp": "2026-10-08T07:57:16.246265",
+      "patient_name": "Validation Subject Alpha",
+      "risk_level": "Medium",
+      "score": 0.474194051869695,
+      "aqi": 140.0,
+      "baseline_score": 0.4550559991564641,
+      "rf_score": 0.47745694567446023,
+      "gb_score": 0.4805001844215451
+    },
+    {
+      "id": 114,
+      "timestamp": "2026-10-08T07:57:16.135168",
+      "patient_name": "Sarah Connor",
+      "risk_level": "Medium",
+      "score": 0.6437284607187522,
+      "aqi": 135.0,
+      "baseline_score": 0.6649023756121206,
+      "rf_score": 0.6205270422338959,
+      "gb_score": 0.6563429217569244
+    },
+    {
+      "id": 113,
+      "timestamp": "2026-10-08T07:01:35.951451",
+      "patient_name": "Alex Rivera",
+      "risk_level": "Medium",
+      "score": 0.62,
+      "aqi": 85.0,
+      "baseline_score": 0.48365374281846557,
+      "rf_score": 0.5597685633691987,
+      "gb_score": 0.5431941431274951
+    },
+    {
+      "id": 112,
+      "timestamp": "2026-10-08T01:52:47.406163",
+      "patient_name": "Alex Rivera (Acute Flare-up)",
+      "risk_level": "High",
+      "score": 0.9812261702649004,
+      "aqi": 260.0,
+      "baseline_score": 0.9981050966869416,
+      "rf_score": 0.9617273504207621,
+      "gb_score": 0.9922855268980183
+    },
+    {
+      "id": 111,
+      "timestamp": "2026-10-08T01:37:06.128934",
+      "patient_name": "Alex Rivera",
+      "risk_level": "Medium",
+      "score": 0.6011238928498789,
+      "aqi": 125.0,
+      "baseline_score": 0.6534355015944516,
+      "rf_score": 0.5909122799952997,
+      "gb_score": 0.5851797013321717
+    },
+    {
+      "id": 110,
+      "timestamp": "2026-09-30T19:47:18.722606",
+      "patient_name": "Emergency Patient",
+      "risk_level": "High",
+      "score": 0.88,
+      "aqi": 30.0,
+      "baseline_score": 0.3750357257926041,
+      "rf_score": 0.4680989619745658,
+      "gb_score": 0.27487228109425393
+    }
+  ]
+}

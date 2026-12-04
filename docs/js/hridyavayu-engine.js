@@ -1,8 +1,10 @@
 /**
- * HridyaVayu Client-Side ML Ensemble & Clinical Telemetry Engine
- * -------------------------------------------------------------
+ * HridyaVayu Client-Side ML Ensemble, HS256 JWT Auth & Clinical Telemetry Engine
+ * -----------------------------------------------------------------------------
  * Enables the complete HridyaVayu Asthma Decision Support System to run
  * 100% natively in the browser on GitHub Pages with:
+ *   - Real RFC 7519 HS256 JWT token signing & verification (Web Crypto HMAC-SHA256)
+ *   - Password strength validation, salted SHA-256 hashing, RBAC & IDOR checks
  *   - Exact scikit-learn StandardScaler + Logistic Regression + Random Forest (120 trees)
  *     + Gradient Boosting (100x3 trees) + Soft-Voting Ensemble [1, 2, 2]
  *   - GINA Step-5 Deterministic Clinical Safety Guardrails & Shannon Entropy
@@ -13,60 +15,245 @@
 (function (global) {
   'use strict';
 
-  const STORAGE_KEY = 'hridyavayu_ghpages_store_v1';
+  const STORAGE_KEY = 'hridyavayu_ghpages_store_v2';
+  const SECRET_KEY_STORAGE = 'hridyavayu_ghpages_jwt_secret_v1';
+  const JWT_EXPIRY_MINUTES = 60;
   const originalFetch = typeof global.fetch === 'function' ? global.fetch.bind(global) : null;
+
+  const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+  const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,80}$/;
+
+  // Sandbox-only demo passwords (only used in static GitHub Pages mode, never on Flask backend)
+  const STATIC_DEMO_CREDS = {
+    User: { identifier: 'demo_user', password: 'DemoPatient2026' },
+    Admin: { identifier: 'demo_admin', password: 'DemoDoctor2026' },
+  };
 
   let modelPromise = null;
   let edaPromise = null;
   let seedPromise = null;
+  let revokedJtis = new Set();
 
-  // ==================== STORAGE HELPERS ====================
+  // ==================== WEB CRYPTO HS256 JWT & HASHING ====================
 
-  function defaultStore() {
+  function base64UrlEncodeBytes(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function base64UrlEncodeJson(obj) {
+    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    return base64UrlEncodeBytes(bytes);
+  }
+
+  function base64UrlDecodeJson(str) {
+    const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+
+  function randomHex(byteLen) {
+    const bytes = new Uint8Array(byteLen);
+    if (global.crypto && global.crypto.getRandomValues) {
+      global.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < byteLen; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function getJwtSecret() {
+    try {
+      let secret = global.sessionStorage && global.sessionStorage.getItem(SECRET_KEY_STORAGE);
+      if (!secret) {
+        secret = randomHex(32);
+        if (global.sessionStorage) global.sessionStorage.setItem(SECRET_KEY_STORAGE, secret);
+      }
+      return secret;
+    } catch (_) {
+      return 'hridyavayu-ephemeral-static-demo-secret-key';
+    }
+  }
+
+  async function hmacSha256(message, secret) {
+    if (global.crypto && global.crypto.subtle) {
+      const enc = new TextEncoder();
+      const key = await global.crypto.subtle.importKey(
+        'raw',
+        enc.encode(secret),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const sig = await global.crypto.subtle.sign('HMAC', key, enc.encode(message));
+      return base64UrlEncodeBytes(new Uint8Array(sig));
+    }
+    // Fallback for non-secure HTTP contexts without crypto.subtle
+    let h = 2166136261;
+    const combined = `${secret}:${message}`;
+    for (let i = 0; i < combined.length; i++) {
+      h ^= combined.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return base64UrlEncodeJson({ f: (h >>> 0).toString(16) });
+  }
+
+  async function hashPasswordStatic(password, salt) {
+    const usedSalt = salt || randomHex(12);
+    const digest = await hmacSha256(password, `hridyavayu-pw:${usedSalt}`);
+    return `sha256$${usedSalt}$${digest}`;
+  }
+
+  async function verifyPasswordStatic(storedHash, password) {
+    if (!storedHash || !password) return false;
+    const parts = String(storedHash).split('$');
+    if (parts.length !== 3 || parts[0] !== 'sha256') return false;
+    const recomputed = await hashPasswordStatic(password, parts[1]);
+    return recomputed === storedHash;
+  }
+
+  async function createAccessToken(user) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expSec = nowSec + JWT_EXPIRY_MINUTES * 60;
+    const header = { alg: 'HS256', typ: 'JWT' };
+    const payload = {
+      sub: String(user.id),
+      role: user.role || 'User',
+      iat: nowSec,
+      exp: expSec,
+      jti: randomHex(16),
+      type: 'access',
+    };
+    const signingInput = `${base64UrlEncodeJson(header)}.${base64UrlEncodeJson(payload)}`;
+    const signature = await hmacSha256(signingInput, getJwtSecret());
     return {
-      users: [
-        {
-          id: 1,
-          name: 'Alex Rivera',
-          full_name: 'Alex Rivera',
-          age: 28,
-          gender: 'Male',
-          phone_no: '+1-555-0143',
-          medical_history: 'Diagnosed bronchial asthma, allergen sensitive',
-          emergency_contact_name: 'Maria Rivera (Spouse)',
-          emergency_contact_phone: '+1-555-0188',
-          role: 'User',
-        },
-        {
-          id: 2,
-          name: 'Dr. Sarah Mitchell, MD',
-          full_name: 'Dr. Sarah Mitchell, MD',
-          age: 45,
-          gender: 'Female',
-          phone_no: '+1-555-0199',
-          medical_history: 'Chief of Respiratory Medicine',
-          emergency_contact_name: 'Hospital Emergency Desk',
-          emergency_contact_phone: '+1-800-911-0000',
-          role: 'Admin',
-        },
-      ],
-      inhalerDoses: { '1': 6, '2': 0 },
-      predictions: [],
-      sensors: [],
-      alerts: [],
-      quizResponses: [],
+      token: `${signingInput}.${signature}`,
+      expiresIn: JWT_EXPIRY_MINUTES * 60,
     };
   }
 
-  function loadStore() {
+  async function verifyAccessToken(token) {
+    if (!token || typeof token !== 'string') {
+      return { error: 'Missing Authorization header.', code: 'missing_token' };
+    }
+    const parts = token.split('.');
+    if (parts.length !== 3) {
+      return { error: 'Invalid authentication token.', code: 'invalid_token' };
+    }
+    const [hPart, pPart, sigPart] = parts;
+    const expectedSig = await hmacSha256(`${hPart}.${pPart}`, getJwtSecret());
+    if (sigPart !== expectedSig) {
+      return { error: 'Invalid authentication token.', code: 'invalid_token' };
+    }
+    try {
+      const payload = base64UrlDecodeJson(pPart);
+      if (payload.type !== 'access' || !payload.sub || !payload.exp) {
+        return { error: 'Invalid token claims.', code: 'invalid_token' };
+      }
+      if (revokedJtis.has(payload.jti)) {
+        return { error: 'Token has been revoked. Please sign in again.', code: 'invalid_token' };
+      }
+      if (Math.floor(Date.now() / 1000) >= Number(payload.exp)) {
+        return { error: 'Authentication token has expired.', code: 'token_expired' };
+      }
+      return { payload };
+    } catch (_) {
+      return { error: 'Invalid authentication token.', code: 'invalid_token' };
+    }
+  }
+
+  function validatePasswordStrength(password) {
+    if (typeof password !== 'string' || password.length < 8) {
+      return 'Password must be at least 8 characters long.';
+    }
+    if (password.length > 128) {
+      return 'Password must not exceed 128 characters.';
+    }
+    if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
+      return 'Password must contain at least one letter and one number.';
+    }
+    return null;
+  }
+
+  function sanitizeUser(u) {
+    return {
+      id: u.id,
+      username: u.username || null,
+      email: u.email || null,
+      name: u.name,
+      full_name: u.name,
+      age: u.age,
+      gender: u.gender,
+      phone_no: u.phone_no,
+      medical_history: u.medical_history,
+      emergency_contact_name: u.emergency_contact_name,
+      emergency_contact_phone: u.emergency_contact_phone,
+      role: u.role || 'User',
+      is_active: u.is_active !== false,
+      created_at: u.created_at || new Date().toISOString(),
+      has_password: Boolean(u.password_hash),
+    };
+  }
+
+  // ==================== STORAGE HELPERS ====================
+
+  async function ensureSeededStore() {
+    let store = null;
     try {
       const raw = global.localStorage && global.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return defaultStore();
-      const parsed = JSON.parse(raw);
-      return { ...defaultStore(), ...parsed };
-    } catch (_) {
-      return defaultStore();
+      if (raw) store = JSON.parse(raw);
+    } catch (_) {}
+
+    if (!store || !Array.isArray(store.users) || store.users.length < 2) {
+      const patientHash = await hashPasswordStatic(STATIC_DEMO_CREDS.User.password);
+      const doctorHash = await hashPasswordStatic(STATIC_DEMO_CREDS.Admin.password);
+      store = {
+        users: [
+          {
+            id: 1,
+            username: 'demo_user',
+            email: 'alex.rivera@hridyavayu.demo',
+            password_hash: patientHash,
+            name: 'Alex Rivera',
+            age: 28,
+            gender: 'Male',
+            phone_no: '+1-555-0143',
+            medical_history: 'Diagnosed bronchial asthma, allergen sensitive',
+            emergency_contact_name: 'Maria Rivera (Spouse)',
+            emergency_contact_phone: '+1-555-0188',
+            role: 'User',
+            is_active: true,
+            created_at: '2026-10-01T08:00:00Z',
+          },
+          {
+            id: 2,
+            username: 'demo_admin',
+            email: 'dr.mitchell@hridyavayu.demo',
+            password_hash: doctorHash,
+            name: 'Dr. Sarah Mitchell, MD',
+            age: 45,
+            gender: 'Female',
+            phone_no: '+1-555-0199',
+            medical_history: 'Chief of Respiratory Medicine',
+            emergency_contact_name: 'Hospital Emergency Desk',
+            emergency_contact_phone: '+1-800-911-0000',
+            role: 'Admin',
+            is_active: true,
+            created_at: '2026-10-01T08:00:00Z',
+          },
+        ],
+        inhalerDoses: { '1': 6, '2': 0 },
+        predictions: [],
+        sensors: [],
+        alerts: [],
+        quizResponses: [],
+      };
+      saveStore(store);
     }
+    return store;
   }
 
   function saveStore(store) {
@@ -75,6 +262,17 @@
         global.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
       }
     } catch (_) {}
+  }
+
+  function findUserByIdentifier(store, identifier) {
+    const ident = String(identifier || '').trim();
+    const lower = ident.toLowerCase();
+    return store.users.find(
+      (u) =>
+        (u.email && u.email.toLowerCase() === lower) ||
+        (u.username && u.username === ident) ||
+        (u.phone_no && u.phone_no === ident)
+    );
   }
 
   // ==================== DATA LOADERS ====================
@@ -196,7 +394,6 @@
       env_risk_score: envRiskScore,
     };
 
-    // Match app.py's exact pd.get_dummies(single_row_df, drop_first=True) alignment
     const cols = model.feature_columns;
     const mean = model.scaler.mean;
     const scale = model.scaler.scale;
@@ -480,7 +677,7 @@
     };
   }
 
-  // ==================== VIRTUAL API ROUTER ====================
+  // ==================== VIRTUAL API ROUTER WITH JWT GUARD ====================
 
   function jsonResponse(obj, status = 200) {
     return new Response(JSON.stringify(obj), {
@@ -498,66 +695,200 @@
     }
   }
 
+  function extractBearerFromOptions(options) {
+    const hdrs = (options && options.headers) || {};
+    let authHeader = '';
+    if (typeof Headers !== 'undefined' && hdrs instanceof Headers) {
+      authHeader = hdrs.get('Authorization') || hdrs.get('authorization') || '';
+    } else {
+      authHeader = hdrs.Authorization || hdrs.authorization || '';
+    }
+    const parts = String(authHeader).trim().split(/\s+/);
+    if (parts.length === 2 && parts[0].toLowerCase() === 'bearer' && parts[1]) {
+      return parts[1];
+    }
+    return null;
+  }
+
+  async function requireJwt(store, options) {
+    const token = extractBearerFromOptions(options);
+    if (!token) {
+      return { res: jsonResponse({ success: false, error: 'Missing Authorization header.', code: 'missing_token' }, 401) };
+    }
+    const check = await verifyAccessToken(token);
+    if (check.error) {
+      return { res: jsonResponse({ success: false, error: check.error, code: check.code }, 401) };
+    }
+    const userId = Number(check.payload.sub);
+    const user = store.users.find((u) => u.id === userId);
+    if (!user) {
+      return { res: jsonResponse({ success: false, error: 'Authenticated user no longer exists.', code: 'user_not_found' }, 401) };
+    }
+    if (user.is_active === false) {
+      return { res: jsonResponse({ success: false, error: 'User account is inactive.', code: 'account_inactive' }, 401) };
+    }
+    return { user, payload: check.payload };
+  }
+
+  function checkUserAccess(authUser, targetUserId) {
+    if (authUser.role === 'Admin' || authUser.id === Number(targetUserId)) return null;
+    return jsonResponse({ success: false, error: 'Access denied for requested user resource.', code: 'forbidden' }, 403);
+  }
+
   async function handleVirtualApi(urlStr, options) {
     const parsedUrl = new URL(urlStr, global.location ? global.location.href : 'http://localhost/');
     const path = parsedUrl.pathname;
     const body = parseBody(options);
+    const store = await ensureSeededStore();
 
-    // 1. Auth Login
+    // -------- PUBLIC AUTH ROUTES --------
+
+    // 1. Auth Login (HS256 JWT)
     if (path === '/api/auth/login') {
-      const store = loadStore();
-      const username = String(body.username || '').trim();
-      const isAdmin = username.toLowerCase().includes('admin');
-      const user = store.users.find((u) => (isAdmin ? u.role === 'Admin' : u.role === 'User')) || store.users[0];
-      return jsonResponse({
-        success: true,
-        user: {
-          ...user,
-          role: isAdmin ? 'Admin' : 'User',
-          username: username || user.name,
-          full_name: user.name,
-        },
-      });
-    }
+      const identifier = String(
+        body.identifier || body.email || body.username || body.phone_no || ''
+      ).trim();
+      const password = body.password;
 
-    // 2. Auth Signup
-    if (path === '/api/auth/signup') {
-      const store = loadStore();
-      const name = String(body.name || body.full_name || body.username || 'Alex Rivera').trim();
-      const phone = String(body.phone_no || `+1-555-${Math.floor(1000 + Math.random() * 9000)}`);
-      const role = String(body.role || 'User').trim();
-
-      let user = store.users.find((u) => u.phone_no === phone);
-      if (!user) {
-        user = {
-          id: store.users.length + 1,
-          name,
-          full_name: name,
-          age: Number(body.age || 30),
-          gender: body.gender || 'Other',
-          phone_no: phone,
-          medical_history: body.medical_history || 'Mild intermittent asthma',
-          emergency_contact_name: body.emergency_contact_name || 'Primary Contact',
-          emergency_contact_phone: body.emergency_contact_phone || '+1-555-0188',
-          role,
-        };
-        store.users.push(user);
-        store.inhalerDoses[String(user.id)] = 0;
-        saveStore(store);
+      if (!identifier || typeof password !== 'string' || !password) {
+        return jsonResponse({ success: false, error: 'Login identifier and password are required.' }, 400);
       }
+
+      const user = findUserByIdentifier(store, identifier);
+      if (!user) {
+        return jsonResponse({ success: false, error: 'Invalid credentials.' }, 401);
+      }
+      if (!user.password_hash) {
+        return jsonResponse(
+          {
+            success: false,
+            error: 'Password setup is required for this account before password login.',
+            code: 'password_setup_required',
+          },
+          403
+        );
+      }
+      const valid = await verifyPasswordStatic(user.password_hash, password);
+      if (!valid) {
+        return jsonResponse({ success: false, error: 'Invalid credentials.' }, 401);
+      }
+      if (user.is_active === false) {
+        return jsonResponse({ success: false, error: 'Account is inactive.', code: 'account_inactive' }, 403);
+      }
+
+      const { token, expiresIn } = await createAccessToken(user);
       return jsonResponse({
         success: true,
-        message: 'Account registered successfully',
-        user: {
-          ...user,
-          role,
-          username: name.toLowerCase().replace(/\s+/g, '_'),
-          full_name: user.name,
-        },
+        access_token: token,
+        token_type: 'Bearer',
+        expires_in: expiresIn,
+        user: sanitizeUser(user),
       });
     }
 
-    // 3. Live Environmental Telemetry (Open-Meteo)
+    // 2. Auth Signup (HS256 JWT + Password Policy + Duplicate Checks)
+    if (path === '/api/auth/signup') {
+      const username = body.username ? String(body.username).trim() : null;
+      const email = body.email ? String(body.email).trim().toLowerCase() : null;
+      const password = body.password;
+      const phone = String(body.phone_no || '').trim();
+
+      if (username && !USERNAME_REGEX.test(username)) {
+        return jsonResponse(
+          { success: false, error: "Username must be 3-80 characters and contain only letters, numbers, '.', '_', or '-'." },
+          400
+        );
+      }
+      if (email && (email.length > 120 || !EMAIL_REGEX.test(email))) {
+        return jsonResponse({ success: false, error: 'Invalid email address format.' }, 400);
+      }
+      if (!username && !email) {
+        return jsonResponse({ success: false, error: 'Either username or email is required.' }, 400);
+      }
+      const pwErr = validatePasswordStrength(password);
+      if (pwErr) {
+        return jsonResponse({ success: false, error: pwErr }, 400);
+      }
+      if (!phone || phone.length > 15) {
+        return jsonResponse({ success: false, error: 'A valid phone number (1-15 characters) is required.' }, 400);
+      }
+      if (username && store.users.some((u) => u.username === username)) {
+        return jsonResponse({ success: false, error: 'An account with this username already exists.' }, 409);
+      }
+      if (email && store.users.some((u) => u.email && u.email.toLowerCase() === email)) {
+        return jsonResponse({ success: false, error: 'An account with this email already exists.' }, 409);
+      }
+      if (store.users.some((u) => u.phone_no === phone)) {
+        return jsonResponse({ success: false, error: 'An account with this phone number already exists.' }, 409);
+      }
+
+      const name = String(body.name || body.full_name || username || email.split('@')[0]).trim();
+      const pwHash = await hashPasswordStatic(password);
+      const user = {
+        id: store.users.reduce((m, u) => Math.max(m, u.id), 0) + 1,
+        username,
+        email,
+        password_hash: pwHash,
+        role: 'User', // Public registration always creates standard Patient ('User') accounts
+        is_active: true,
+        created_at: new Date().toISOString(),
+        name,
+        age: Number(body.age || 30),
+        gender: body.gender || 'Other',
+        phone_no: phone,
+        medical_history: body.medical_history || 'Mild intermittent asthma',
+        emergency_contact_name: body.emergency_contact_name || 'Primary Contact',
+        emergency_contact_phone: body.emergency_contact_phone || '+1-555-0188',
+      };
+      store.users.push(user);
+      store.inhalerDoses[String(user.id)] = 0;
+      saveStore(store);
+
+      const { token, expiresIn } = await createAccessToken(user);
+      return jsonResponse(
+        {
+          success: true,
+          message: 'Account registered successfully.',
+          access_token: token,
+          token_type: 'Bearer',
+          expires_in: expiresIn,
+          user: sanitizeUser(user),
+        },
+        201
+      );
+    }
+
+    // 3. Legacy Account Password Setup
+    if (path === '/api/auth/setup-password') {
+      const identifier = String(body.identifier || body.username || body.email || body.phone_no || '').trim();
+      const phone = String(body.phone_no || '').trim();
+      const emerg = String(body.emergency_contact_phone || '').trim();
+      const newPassword = body.new_password || body.password;
+      const pwErr = validatePasswordStrength(newPassword);
+      if (pwErr) return jsonResponse({ success: false, error: pwErr }, 400);
+
+      const user = findUserByIdentifier(store, identifier);
+      if (!user || user.phone_no !== phone || user.emergency_contact_phone !== emerg) {
+        return jsonResponse({ success: false, error: 'Account identity verification failed.' }, 401);
+      }
+      if (user.password_hash) {
+        return jsonResponse({ success: false, error: 'Password is already configured for this account.' }, 409);
+      }
+      user.password_hash = await hashPasswordStatic(newPassword);
+      saveStore(store);
+      const { token, expiresIn } = await createAccessToken(user);
+      return jsonResponse({
+        success: true,
+        message: 'Password configured successfully.',
+        access_token: token,
+        token_type: 'Bearer',
+        expires_in: expiresIn,
+        user: sanitizeUser(user),
+      });
+    }
+
+    // -------- PUBLIC TELEMETRY & ANALYTICS ROUTES --------
+
     if (path === '/api/live') {
       const lat = parseFloat(parsedUrl.searchParams.get('lat')) || 28.6139;
       const lon = parseFloat(parsedUrl.searchParams.get('lon')) || 77.209;
@@ -565,16 +896,45 @@
       return jsonResponse(live);
     }
 
-    // 4. ML Prediction Pipeline
+    if (path === '/api/eda_data') {
+      const eda = await loadEdaData();
+      return jsonResponse(eda);
+    }
+
+    // -------- JWT-PROTECTED ROUTES --------
+
+    // 4. Current User Profile (/api/auth/me)
+    if (path === '/api/auth/me') {
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      return jsonResponse({ success: true, user: sanitizeUser(auth.user) });
+    }
+
+    // 5. Logout (/api/auth/logout)
+    if (path === '/api/auth/logout') {
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      if (auth.payload && auth.payload.jti) revokedJtis.add(auth.payload.jti);
+      return jsonResponse({ success: true, message: 'Logged out successfully. Client credentials cleared.' });
+    }
+
+    // 6. ML Prediction Pipeline (@jwt_required)
     if (path === '/predict') {
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = body.user_id != null ? Number(body.user_id) : auth.user.id;
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+
       const model = await loadModel();
-      const result = runEnsembleInference(model, body);
-      const store = loadStore();
-      const userId = Number(body.user_id || 1);
+      const result = runEnsembleInference(model, {
+        ...body,
+        patient_name: body.patient_name || auth.user.name,
+      });
 
       store.sensors.unshift({
         id: Date.now(),
-        user_id: userId,
+        user_id: targetUserId,
         timestamp: result.timestamp,
         air_quality: Math.round(result._parsed.aqi),
         pm25: result._parsed.pm25,
@@ -593,7 +953,7 @@
         score: result.risk_score,
         aqi: result._parsed.aqi,
         symptoms: result._parsed.symptomsFreq,
-        user_id: userId,
+        user_id: targetUserId,
         baseline_score: result.model_breakdown.baseline_linear_regression,
         rf_score: result.model_breakdown.random_forest,
         gb_score: result.model_breakdown.gradient_boosting,
@@ -603,7 +963,7 @@
       if (result.risk_score >= 0.6) {
         store.alerts.unshift({
           id: Date.now(),
-          user_id: userId,
+          user_id: targetUserId,
           message: `Elevated Asthma Risk (${(result.risk_score * 100).toFixed(1)}%) detected for ${result.patient_name}. Enact airway safety action plan.`,
           timestamp: result.timestamp,
         });
@@ -614,12 +974,17 @@
       return jsonResponse(result);
     }
 
-    // 5. Upload Sensor Data
+    // 7. Upload Sensor Data (@jwt_required)
     if (path === '/upload-sensor-data' || path === '/api/upload-sensor-data') {
-      const store = loadStore();
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = body.user_id != null ? Number(body.user_id) : auth.user.id;
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+
       const rec = {
         id: Date.now(),
-        user_id: Number(body.user_id || 1),
+        user_id: targetUserId,
         timestamp: new Date().toISOString(),
         air_quality: Number(body.air_quality ?? body.AQI ?? 50),
         pm25: Number(body.pm25 ?? body['PM2.5'] ?? 15),
@@ -635,39 +1000,54 @@
       return jsonResponse({ success: true, message: 'Sensor data synced', sensor_id: rec.id, data: rec });
     }
 
-    // 6. Submit Quiz
+    // 8. Submit Quiz (@jwt_required)
     if (path === '/submit-quiz' || path === '/api/submit-quiz') {
-      const store = loadStore();
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = body.user_id != null ? Number(body.user_id) : auth.user.id;
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+
       const responses = Array.isArray(body.responses) ? body.responses : [];
       store.quizResponses = [...responses, ...store.quizResponses].slice(0, 100);
       saveStore(store);
       return jsonResponse({ success: true, message: `Stored ${responses.length} quiz responses`, responses });
     }
 
-    // 7. Inhaler Tracker
+    // 9. Inhaler Tracker (@jwt_required)
     if (path.startsWith('/api/inhaler/count/') || path.startsWith('/get-inhaler-usage/')) {
-      const userId = path.split('/').pop() || '1';
-      const store = loadStore();
-      const total = Number(store.inhalerDoses[String(userId)] || 0);
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = Number(path.split('/').pop() || auth.user.id);
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+      const total = Number(store.inhalerDoses[String(targetUserId)] || 0);
       return jsonResponse({ success: true, total_doses: total });
     }
 
     if (path === '/api/inhaler/use' || path === '/use-inhaler') {
-      const userId = String(body.user_id || 1);
-      const store = loadStore();
-      store.inhalerDoses[userId] = Number(store.inhalerDoses[userId] || 0) + 1;
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = body.user_id != null ? Number(body.user_id) : auth.user.id;
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+      const key = String(targetUserId);
+      store.inhalerDoses[key] = Number(store.inhalerDoses[key] || 0) + 1;
       saveStore(store);
       return jsonResponse({
         success: true,
-        total_doses: store.inhalerDoses[userId],
+        total_doses: store.inhalerDoses[key],
         message: 'Inhaler dose logged successfully',
       });
     }
 
     if (path === '/api/inhaler/reset') {
-      const userId = String(body.user_id || 1);
-      const store = loadStore();
-      store.inhalerDoses[userId] = 0;
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = body.user_id != null ? Number(body.user_id) : auth.user.id;
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+      store.inhalerDoses[String(targetUserId)] = 0;
       saveStore(store);
       return jsonResponse({
         success: true,
@@ -676,16 +1056,19 @@
       });
     }
 
-    // 8. Emergency SOS Alert
+    // 10. Emergency SOS Alert (@jwt_required)
     if (path === '/api/sos/alert') {
-      const store = loadStore();
-      const userId = Number(body.user_id || 1);
-      const patientName = body.patient_name || 'Alex Rivera';
-      const user = store.users.find((u) => u.id === userId);
-      const contact = (user && user.emergency_contact_phone) || '+1-555-0188';
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      const targetUserId = body.user_id != null ? Number(body.user_id) : auth.user.id;
+      const idorErr = checkUserAccess(auth.user, targetUserId);
+      if (idorErr) return idorErr;
+      const patientName = body.patient_name || auth.user.name || 'Patient';
+      const user = store.users.find((u) => u.id === targetUserId) || auth.user;
+      const contact = user.emergency_contact_phone || '+1-555-0188';
       store.alerts.unshift({
         id: Date.now(),
-        user_id: userId,
+        user_id: targetUserId,
         message: `CRITICAL RESPIRATORY DISTRESS SOS: Patient ${patientName} triggered Emergency SOS!`,
         timestamp: new Date().toISOString(),
       });
@@ -697,9 +1080,17 @@
       });
     }
 
-    // 9. Admin / Physician Console Overview
+    // 11. Admin / Physician Console Overview (@jwt_required + @roles_required('Admin'))
     if (path === '/api/admin/overview') {
-      const store = loadStore();
+      const auth = await requireJwt(store, options);
+      if (auth.res) return auth.res;
+      if (auth.user.role !== 'Admin') {
+        return jsonResponse(
+          { success: false, error: 'Insufficient permissions for this resource.', code: 'forbidden' },
+          403
+        );
+      }
+
       const seed = (await loadSeedTelemetry()) || {
         stats: { total_users: 3, total_sensors: 166, total_predictions: 124, high_risk_alerts: 79, avg_risk: 0.65 },
         review1_models: {
@@ -744,12 +1135,6 @@
       });
     }
 
-    // 10. EDA Dataset Analytics
-    if (path === '/api/eda_data') {
-      const eda = await loadEdaData();
-      return jsonResponse(eda);
-    }
-
     return null;
   }
 
@@ -773,6 +1158,7 @@
   }
 
   if (typeof global.window !== 'undefined' && originalFetch) {
+    global.HRIDYAVAYU_STATIC_MODE = true;
     global.fetch = async function (input, init) {
       if (shouldIntercept(input)) {
         const urlStr = typeof input === 'string' ? input : input.url;
@@ -782,8 +1168,9 @@
       return originalFetch(input, init);
     };
 
-    // Preload the ML ensemble in the background as soon as the page loads
+    // Preload the ML ensemble & seed telemetry in the background
     global.window.addEventListener('DOMContentLoaded', () => {
+      ensureSeededStore().catch(() => {});
       loadModel().catch(() => {});
       loadSeedTelemetry().catch(() => {});
     });
@@ -793,6 +1180,10 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { runEnsembleInference, buildFeatureVector, predictLR, predictRF, predictGB };
   } else {
-    global.HridyaVayuEngine = { runEnsembleInference, loadModel };
+    global.HridyaVayuEngine = {
+      runEnsembleInference,
+      loadModel,
+      demoCredentials: (role) => STATIC_DEMO_CREDS[role === 'Admin' ? 'Admin' : 'User'],
+    };
   }
 })(typeof window !== 'undefined' ? window : globalThis);

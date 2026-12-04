@@ -7,6 +7,13 @@ class User(db.Model):
     __tablename__ = 'user'
 
     id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=True)
+    email = db.Column(db.String(120), unique=True, nullable=True)
+    password_hash = db.Column(db.String(255), nullable=True)
+    role = db.Column(db.String(20), nullable=False, default='User', server_default='User')
+    is_active = db.Column(db.Boolean, nullable=False, default=True, server_default='1')
+    created_at = db.Column(db.DateTime, nullable=True, default=datetime.utcnow)
+
     name = db.Column(db.String(100), nullable=False)
     age = db.Column(db.Integer, nullable=False, default=30)
     gender = db.Column(db.String(10), nullable=False, default='Other')
@@ -20,6 +27,8 @@ class User(db.Model):
     def to_dict(self):
         return {
             'id': self.id,
+            'username': self.username,
+            'email': self.email,
             'name': self.name,
             'full_name': self.name,
             'age': self.age,
@@ -27,7 +36,11 @@ class User(db.Model):
             'phone_no': self.phone_no,
             'medical_history': self.medical_history,
             'emergency_contact_name': self.emergency_contact_name,
-            'emergency_contact_phone': self.emergency_contact_phone
+            'emergency_contact_phone': self.emergency_contact_phone,
+            'role': self.role,
+            'is_active': bool(self.is_active),
+            'created_at': self.created_at.isoformat() if self.created_at and hasattr(self.created_at, 'isoformat') else self.created_at,
+            'has_password': bool(self.password_hash)
         }
 
 class SensorData(db.Model):

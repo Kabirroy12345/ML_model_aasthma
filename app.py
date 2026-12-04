@@ -6,16 +6,34 @@ import os
 import json
 import pickle
 import sqlite3
-import hashlib
+import logging
 import warnings
 import numpy as np
 import pandas as pd
 import requests
 from datetime import datetime
-from flask import Flask, request, jsonify, render_template, send_from_directory
+from dotenv import load_dotenv
+from flask import Flask, request, jsonify, render_template, send_from_directory, g
 from flask_cors import CORS
+from flask_migrate import Migrate
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from models import db, User, SensorData, Alert, QuizResponse
+from auth import (
+    authorize_user_access,
+    create_access_token,
+    hash_password,
+    jwt_required,
+    normalize_and_validate_email,
+    normalize_and_validate_username,
+    roles_required,
+    validate_password_strength,
+    verify_password,
+)
+
+load_dotenv()
+logger = logging.getLogger(__name__)
 
 warnings.filterwarnings('ignore')
 
@@ -23,7 +41,7 @@ warnings.filterwarnings('ignore')
 
 REVIEW1_MODEL_PATH = "results/review1_ensemble.pkl"
 FALLBACK_MODEL_PATH = "results/best_ensemble_model.pkl"
-DB_PATH = "asthmai.db"
+DB_PATH = os.environ.get("DB_PATH", "asthmai.db")
 
 # ==================== MODEL LOADING ====================
 
@@ -105,28 +123,45 @@ aqi_service = RealTimeAQI()
 # ==================== FLASK & SQLALCHEMY SETUP ====================
 
 app = Flask(__name__, template_folder='web_ui', static_folder='web_ui')
-CORS(app, resources={r"/*": {"origins": "*"}})
+
+cors_origins = os.environ.get("CORS_ORIGINS", "*")
+if cors_origins != "*":
+    cors_origins = [o.strip() for o in cors_origins.split(",") if o.strip()]
+CORS(app, resources={r"/*": {"origins": cors_origins}})
 
 app.config['SQLALCHEMY_DATABASE_URI'] = f"sqlite:///{os.path.abspath(DB_PATH)}"
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['TEMPLATES_AUTO_RELOAD'] = True
+app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY')
+app.config['JWT_ACCESS_EXPIRES_MINUTES'] = os.environ.get('JWT_ACCESS_EXPIRES_MINUTES', '60')
+
 db.init_app(app)
+migrate = Migrate(app, db)
 
 # ==================== DATABASE HELPERS ====================
-
-def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode('utf-8')).hexdigest()
 
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
-def init_db():
-    with app.app_context():
-        db.create_all()
+def _user_table_has_auth_columns(conn) -> bool:
+    cur = conn.cursor()
+    cur.execute("PRAGMA table_info(user)")
+    cols = {col[1] for col in cur.fetchall()}
+    required = {'username', 'email', 'password_hash', 'role', 'is_active', 'created_at'}
+    return len(cols) > 0 and required.issubset(cols)
 
+def init_db():
     with get_db_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='user'")
+        user_table_exists = cur.fetchone() is not None
+
+        if not user_table_exists:
+            with app.app_context():
+                db.create_all()
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS predictions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,7 +188,6 @@ def init_db():
         """)
 
         # Upgrades for existing predictions table
-        cur = conn.cursor()
         cur.execute("PRAGMA table_info(predictions)")
         cols = [col[1] for col in cur.fetchall()]
         for col_name, col_def in [
@@ -177,33 +211,40 @@ def init_db():
             if 'aqi' in s_cols:
                 conn.execute("UPDATE sensor_data SET air_quality = aqi WHERE aqi IS NOT NULL")
 
-        # Seed Demo User & Admin in User ORM table
-        with app.app_context():
-            if not User.query.filter_by(phone_no="+1-555-0143").first():
-                demo_patient = User(
-                    name="Alex Rivera",
-                    age=28,
-                    gender="Male",
-                    phone_no="+1-555-0143",
-                    medical_history="Diagnosed bronchial asthma, allergen sensitive",
-                    emergency_contact_name="Maria Rivera (Spouse)",
-                    emergency_contact_phone="+1-555-0188"
-                )
-                db.session.add(demo_patient)
+        # Seed demo user profiles only when schema is migrated and records are absent (never assign fake password hashes)
+        if _user_table_has_auth_columns(conn):
+            with app.app_context():
+                if not User.query.filter_by(phone_no="+1-555-0143").first():
+                    demo_patient = User(
+                        username="demo_user",
+                        name="Alex Rivera",
+                        age=28,
+                        gender="Male",
+                        phone_no="+1-555-0143",
+                        role="User",
+                        is_active=True,
+                        medical_history="Diagnosed bronchial asthma, allergen sensitive",
+                        emergency_contact_name="Maria Rivera (Spouse)",
+                        emergency_contact_phone="+1-555-0188"
+                    )
+                    db.session.add(demo_patient)
 
-            if not User.query.filter_by(phone_no="+1-555-0199").first():
-                demo_doctor = User(
-                    name="Dr. Sarah Mitchell, MD",
-                    age=45,
-                    gender="Female",
-                    phone_no="+1-555-0199",
-                    medical_history="Chief of Respiratory Medicine",
-                    emergency_contact_name="Hospital Emergency Desk",
-                    emergency_contact_phone="+1-800-911-0000"
-                )
-                db.session.add(demo_doctor)
+                if not User.query.filter_by(phone_no="+1-555-0199").first():
+                    demo_doctor = User(
+                        username="demo_admin",
+                        name="Dr. Sarah Mitchell, MD",
+                        age=45,
+                        gender="Female",
+                        phone_no="+1-555-0199",
+                        role="Admin",
+                        is_active=True,
+                        medical_history="Chief of Respiratory Medicine",
+                        emergency_contact_name="Hospital Emergency Desk",
+                        emergency_contact_phone="+1-800-911-0000"
+                    )
+                    db.session.add(demo_doctor)
 
-            db.session.commit()
+                db.session.commit()
 
 # ==================== STATIC & FIGURE ROUTES ====================
 
@@ -221,171 +262,358 @@ def serve_figures(filename):
 
 # ==================== AUTHENTICATION & PROFILE ROUTES ====================
 
+def _resolve_authorized_user_id(data: dict):
+    """Resolve target user_id from payload (defaulting to current JWT user) and verify ownership."""
+    raw_user_id = data.get("user_id")
+    if raw_user_id is None or raw_user_id == "":
+        return g.current_user.id, None
+    try:
+        target_user_id = int(raw_user_id)
+    except (TypeError, ValueError):
+        return None, (jsonify({"success": False, "error": "Invalid user_id format."}), 400)
+    auth_err = authorize_user_access(target_user_id)
+    if auth_err:
+        return None, auth_err
+    return target_user_id, None
+
+
+def _find_user_by_identifier(identifier: str):
+    """Look up a user by email, username, or phone_no."""
+    ident = identifier.strip()
+    if "@" in ident:
+        user = User.query.filter_by(email=ident.lower()).first()
+        if user:
+            return user
+    return User.query.filter(
+        or_(User.username == ident, User.phone_no == ident, User.email == ident.lower())
+    ).first()
+
+
 @app.route("/api/auth/signup", methods=["POST"])
 def auth_signup():
     try:
-        data = request.get_json(force=True) or {}
-        name = data.get("name") or data.get("full_name") or data.get("username", "Alex Rivera").strip()
-        age = int(data.get("age", 30) or 30)
-        gender = data.get("gender", "Other")
-        phone_no = data.get("phone_no") or f"+1-555-{np.random.randint(1000, 9999)}"
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Invalid JSON request body."}), 400
+
+        raw_username = data.get("username")
+        raw_email = data.get("email")
+        password = data.get("password")
+        phone_no = str(data.get("phone_no") or "").strip()
+
+        username, username_err = normalize_and_validate_username(raw_username)
+        if username_err:
+            return jsonify({"success": False, "error": username_err}), 400
+
+        email, email_err = normalize_and_validate_email(raw_email)
+        if email_err:
+            return jsonify({"success": False, "error": email_err}), 400
+
+        if not username and not email:
+            return jsonify({"success": False, "error": "Either username or email is required."}), 400
+
+        pw_err = validate_password_strength(password)
+        if pw_err:
+            return jsonify({"success": False, "error": pw_err}), 400
+
+        if not phone_no or len(phone_no) > 15:
+            return jsonify({"success": False, "error": "A valid phone_no (1-15 characters) is required."}), 400
+
+        raw_name = (data.get("name") or data.get("full_name") or username or email.split("@")[0]).strip()
+        if not raw_name or len(raw_name) > 100:
+            return jsonify({"success": False, "error": "Name must be between 1 and 100 characters."}), 400
+
+        try:
+            age = int(data.get("age", 30) if data.get("age") is not None else 30)
+            if age < 0 or age > 130:
+                return jsonify({"success": False, "error": "Age must be between 0 and 130."}), 400
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "error": "Age must be a valid integer."}), 400
+
+        gender = str(data.get("gender") or "Other").strip()[:10] or "Other"
         medical_history = data.get("medical_history", "Mild intermittent asthma")
-        emergency_contact_name = data.get("emergency_contact_name", "Primary Contact")
-        emergency_contact_phone = data.get("emergency_contact_phone", "+1-555-0188")
-        role = data.get("role", "User").strip()
+        emergency_contact_name = str(data.get("emergency_contact_name") or "Primary Contact").strip()[:100]
+        emergency_contact_phone = str(data.get("emergency_contact_phone") or "+1-555-0188").strip()[:15]
 
-        # Check existing phone
-        existing = User.query.filter_by(phone_no=phone_no).first()
-        if existing:
-            user = existing
-        else:
-            user = User(
-                name=name,
-                age=age,
-                gender=gender,
-                phone_no=phone_no,
-                medical_history=medical_history,
-                emergency_contact_name=emergency_contact_name,
-                emergency_contact_phone=emergency_contact_phone
-            )
-            db.session.add(user)
-            db.session.commit()
+        # Check duplicate accounts explicitly
+        if username and User.query.filter_by(username=username).first():
+            return jsonify({"success": False, "error": "An account with this username already exists."}), 409
+        if email and User.query.filter_by(email=email).first():
+            return jsonify({"success": False, "error": "An account with this email already exists."}), 409
+        if User.query.filter_by(phone_no=phone_no).first():
+            return jsonify({"success": False, "error": "An account with this phone number already exists."}), 409
 
+        user = User(
+            username=username,
+            email=email,
+            password_hash=hash_password(password),
+            role="User",  # Public registration always creates standard Patient ('User') accounts
+            is_active=True,
+            created_at=datetime.utcnow(),
+            name=raw_name,
+            age=age,
+            gender=gender,
+            phone_no=phone_no,
+            medical_history=medical_history,
+            emergency_contact_name=emergency_contact_name,
+            emergency_contact_phone=emergency_contact_phone,
+        )
+        db.session.add(user)
+        db.session.commit()
+
+        token, expires_in = create_access_token(user)
         return jsonify({
             "success": True,
-            "message": "Account registered in User table",
-            "user": {
-                **user.to_dict(),
-                "role": role,
-                "username": name.lower().replace(" ", "_"),
-                "full_name": user.name
-            }
-        })
-    except Exception as e:
+            "message": "Account registered successfully.",
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "user": user.to_dict(),
+        }), 201
+
+    except IntegrityError:
         db.session.rollback()
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "An account with those unique details already exists."}), 409
+    except SQLAlchemyError:
+        db.session.rollback()
+        logger.exception("Database error during signup")
+        return jsonify({"success": False, "error": "Unable to complete registration due to a database error."}), 500
+    except Exception:
+        db.session.rollback()
+        logger.exception("Unexpected error during signup")
+        return jsonify({"success": False, "error": "Unable to complete registration."}), 500
+
 
 @app.route("/api/auth/login", methods=["POST"])
 def auth_login():
     try:
-        data = request.get_json(force=True) or {}
-        username = data.get("username", "").strip()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Invalid JSON request body."}), 400
 
-        # Check if admin demo or user demo
-        if "admin" in username.lower():
-            user = User.query.filter_by(phone_no="+1-555-0199").first()
-            role = "Admin"
-        else:
-            user = User.query.filter_by(phone_no="+1-555-0143").first()
-            if not user:
-                user = User.query.first()
-            role = "User"
+        identifier = str(
+            data.get("identifier") or data.get("email") or data.get("username") or data.get("phone_no") or ""
+        ).strip()
+        password = data.get("password")
 
+        if not identifier or not isinstance(password, str) or not password:
+            return jsonify({"success": False, "error": "Login identifier and password are required."}), 400
+
+        user = _find_user_by_identifier(identifier)
         if not user:
-            user = User(
-                name="Alex Rivera",
-                age=28,
-                gender="Male",
-                phone_no="+1-555-0143",
-                emergency_contact_name="Maria Rivera",
-                emergency_contact_phone="+1-555-0188"
-            )
-            db.session.add(user)
+            return jsonify({"success": False, "error": "Invalid credentials."}), 401
+
+        if not user.password_hash:
+            return jsonify({
+                "success": False,
+                "error": "Password setup is required for this account before password login.",
+                "code": "password_setup_required",
+            }), 403
+
+        is_valid, needs_rehash = verify_password(user.password_hash, password)
+        if not is_valid:
+            return jsonify({"success": False, "error": "Invalid credentials."}), 401
+
+        if not user.is_active:
+            return jsonify({
+                "success": False,
+                "error": "Account is inactive. Please contact support.",
+                "code": "account_inactive",
+            }), 403
+
+        if needs_rehash:
+            user.password_hash = hash_password(password)
             db.session.commit()
 
+        token, expires_in = create_access_token(user)
         return jsonify({
             "success": True,
-            "user": {
-                **user.to_dict(),
-                "role": role,
-                "username": username or user.name,
-                "full_name": user.name
-            }
-        })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "user": user.to_dict(),
+        }), 200
+
+    except SQLAlchemyError:
+        db.session.rollback()
+        logger.exception("Database error during login")
+        return jsonify({"success": False, "error": "Authentication service temporarily unavailable."}), 500
+    except Exception:
+        logger.exception("Unexpected error during login")
+        return jsonify({"success": False, "error": "Authentication failed."}), 500
+
+
+@app.route("/api/auth/setup-password", methods=["POST"])
+def auth_setup_password():
+    """Allow legacy pre-migration accounts (password_hash IS NULL) to set an initial password after identity verification."""
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Invalid JSON request body."}), 400
+
+        identifier = str(
+            data.get("identifier") or data.get("username") or data.get("email") or data.get("phone_no") or ""
+        ).strip()
+        phone_no = str(data.get("phone_no") or "").strip()
+        emergency_contact_phone = str(data.get("emergency_contact_phone") or "").strip()
+        new_password = data.get("new_password") or data.get("password")
+
+        if not identifier or not phone_no or not emergency_contact_phone:
+            return jsonify({
+                "success": False,
+                "error": "identifier, phone_no, and emergency_contact_phone are required to verify identity.",
+            }), 400
+
+        pw_err = validate_password_strength(new_password)
+        if pw_err:
+            return jsonify({"success": False, "error": pw_err}), 400
+
+        user = _find_user_by_identifier(identifier)
+        if not user or user.phone_no != phone_no or user.emergency_contact_phone != emergency_contact_phone:
+            return jsonify({"success": False, "error": "Account identity verification failed."}), 401
+
+        if user.password_hash is not None:
+            return jsonify({"success": False, "error": "Password is already configured for this account."}), 409
+
+        if not user.is_active:
+            return jsonify({"success": False, "error": "Account is inactive."}), 403
+
+        if "email" in data and data.get("email"):
+            email, email_err = normalize_and_validate_email(data.get("email"))
+            if email_err:
+                return jsonify({"success": False, "error": email_err}), 400
+            existing_email = User.query.filter(User.email == email, User.id != user.id).first()
+            if existing_email:
+                return jsonify({"success": False, "error": "Email is already in use."}), 409
+            user.email = email
+
+        user.password_hash = hash_password(new_password)
+        db.session.commit()
+
+        token, expires_in = create_access_token(user)
+        return jsonify({
+            "success": True,
+            "message": "Password configured successfully.",
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "user": user.to_dict(),
+        }), 200
+    except SQLAlchemyError:
+        db.session.rollback()
+        logger.exception("Database error during password setup")
+        return jsonify({"success": False, "error": "Unable to complete password setup."}), 500
+
+
+@app.route("/api/auth/me", methods=["GET"])
+@jwt_required
+def auth_me():
+    return jsonify({"success": True, "user": g.current_user.to_dict()}), 200
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+@jwt_required
+def auth_logout():
+    return jsonify({
+        "success": True,
+        "message": "Logged out successfully. Client credentials cleared.",
+    }), 200
+
 
 @app.route("/get-user/<int:user_id>", methods=["GET"])
 @app.route("/api/get-user/<int:user_id>", methods=["GET"])
+@jwt_required
 def get_user_profile(user_id):
+    auth_err = authorize_user_access(user_id)
+    if auth_err:
+        return auth_err
     try:
-        user = User.query.get(user_id)
+        user = db.session.get(User, user_id)
         if not user:
             return jsonify({"success": False, "error": "User not found"}), 404
         return jsonify({
             "success": True,
             "user": user.to_dict()
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error retrieving user profile")
+        return jsonify({"success": False, "error": "Failed to retrieve user profile."}), 500
+
 
 @app.route("/save-profile", methods=["POST"])
 @app.route("/api/save-profile", methods=["POST"])
+@jwt_required
 def save_profile():
     try:
-        data = request.get_json(force=True) or {}
-        user_id = data.get("user_id") or 1
-        phone = data.get("phone_no", "+1-555-0143")
-        user = User.query.get(user_id)
-        if not user:
-            user = User.query.filter_by(phone_no=phone).first()
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
 
+        user = db.session.get(User, user_id)
         if not user:
-            user = User(
-                name=data.get("name", "Alex Rivera"),
-                age=int(data.get("age", 30)),
-                gender=data.get("gender", "Other"),
-                phone_no=phone,
-                emergency_contact_name=data.get("emergency_contact_name", "Primary Contact"),
-                emergency_contact_phone=data.get("emergency_contact_phone", "+1-555-0188")
-            )
-            db.session.add(user)
-        else:
-            if "name" in data: user.name = data["name"]
-            if "age" in data: user.age = int(data["age"])
-            if "gender" in data: user.gender = data["gender"]
-            if "phone_no" in data: user.phone_no = data["phone_no"]
-            if "medical_history" in data: user.medical_history = data["medical_history"]
-            if "emergency_contact_name" in data: user.emergency_contact_name = data["emergency_contact_name"]
-            if "emergency_contact_phone" in data: user.emergency_contact_phone = data["emergency_contact_phone"]
-            if "name" in data: user.name = data["name"]
-            if "age" in data: user.age = int(data["age"])
-            if "gender" in data: user.gender = data["gender"]
-            if "phone_no" in data: user.phone_no = data["phone_no"]
-            if "medical_history" in data: user.medical_history = data["medical_history"]
-            if "emergency_contact_name" in data: user.emergency_contact_name = data["emergency_contact_name"]
-            if "emergency_contact_phone" in data: user.emergency_contact_phone = data["emergency_contact_phone"]
+            return jsonify({"success": False, "error": "User not found"}), 404
+
+        if "name" in data and str(data["name"]).strip():
+            user.name = str(data["name"]).strip()[:100]
+        if "age" in data and data["age"] is not None:
+            age = int(data["age"])
+            if age < 0 or age > 130:
+                return jsonify({"success": False, "error": "Age must be between 0 and 130."}), 400
+            user.age = age
+        if "gender" in data and str(data["gender"]).strip():
+            user.gender = str(data["gender"]).strip()[:10]
+        if "phone_no" in data and str(data["phone_no"]).strip():
+            new_phone = str(data["phone_no"]).strip()[:15]
+            conflict = User.query.filter(User.phone_no == new_phone, User.id != user.id).first()
+            if conflict:
+                return jsonify({"success": False, "error": "Phone number already in use."}), 409
+            user.phone_no = new_phone
+        if "email" in data:
+            email, email_err = normalize_and_validate_email(data["email"])
+            if email_err:
+                return jsonify({"success": False, "error": email_err}), 400
+            if email:
+                conflict = User.query.filter(User.email == email, User.id != user.id).first()
+                if conflict:
+                    return jsonify({"success": False, "error": "Email already in use."}), 409
+            user.email = email
+        if "medical_history" in data:
+            user.medical_history = data["medical_history"]
+        if "emergency_contact_name" in data and str(data["emergency_contact_name"]).strip():
+            user.emergency_contact_name = str(data["emergency_contact_name"]).strip()[:100]
+        if "emergency_contact_phone" in data and str(data["emergency_contact_phone"]).strip():
+            user.emergency_contact_phone = str(data["emergency_contact_phone"]).strip()[:15]
 
         db.session.commit()
         return jsonify({"success": True, "message": "Profile saved successfully", "user": user.to_dict()})
-    except Exception as e:
+    except (TypeError, ValueError):
         db.session.rollback()
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "Invalid profile field value."}), 400
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"success": False, "error": "Profile update conflicts with an existing unique field."}), 409
+    except Exception:
+        db.session.rollback()
+        logger.exception("Error saving user profile")
+        return jsonify({"success": False, "error": "Failed to save profile."}), 500
 
 # ==================== SENSORDATA SYNCING BACKEND ROUTES ====================
 
 @app.route("/upload-sensor-data", methods=["POST"])
 @app.route("/api/upload-sensor-data", methods=["POST"])
+@jwt_required
 def upload_sensor_data():
     """Stores real-time environmental sensor data into SensorData model."""
     try:
-        data = request.get_json(force=True) or {}
-        user_id = int(data.get("user_id") or 1)
-        
-        # Ensure user exists for foreign key
-        user = User.query.get(user_id)
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
+
+        user = db.session.get(User, user_id)
         if not user:
-            user = User(
-                name="Alex Rivera",
-                age=28,
-                gender="Male",
-                phone_no="+1-555-0143",
-                emergency_contact_name="Maria Rivera",
-                emergency_contact_phone="+1-555-0188"
-            )
-            db.session.add(user)
-            db.session.commit()
-            user_id = user.id
+            return jsonify({"success": False, "error": "User not found"}), 404
 
         air_quality = int(data.get("air_quality") or data.get("AQI") or 50)
         pm25 = float(data.get("pm25") or data.get("PM2.5") or 15.0)
@@ -415,14 +643,22 @@ def upload_sensor_data():
             "sensor_id": sensor_record.id,
             "data": sensor_record.to_dict()
         })
-    except Exception as e:
+    except (TypeError, ValueError):
         db.session.rollback()
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "Invalid sensor payload values."}), 400
+    except Exception:
+        db.session.rollback()
+        logger.exception("Error uploading sensor data")
+        return jsonify({"success": False, "error": "Failed to upload sensor data."}), 500
 
 @app.route("/get-user-data/<int:user_id>", methods=["GET"])
 @app.route("/api/get-user-data/<int:user_id>", methods=["GET"])
+@jwt_required
 def get_user_data(user_id):
     """Fetches stored environmental sensor data for a specific user from SensorData table."""
+    auth_err = authorize_user_access(user_id)
+    if auth_err:
+        return auth_err
     try:
         records = SensorData.query.filter_by(user_id=user_id).order_by(SensorData.id.desc()).limit(30).all()
         return jsonify({
@@ -432,26 +668,34 @@ def get_user_data(user_id):
             "sensor_data": [r.to_dict() for r in records],
             "latest": records[0].to_dict() if records else None
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error retrieving user sensor data")
+        return jsonify({"success": False, "error": "Failed to retrieve sensor data."}), 500
 
 # ==================== QUIZRESPONSE BACKEND ROUTES ====================
 
 @app.route("/submit-quiz", methods=["POST"])
 @app.route("/api/submit-quiz", methods=["POST"])
+@jwt_required
 def submit_quiz():
     """Stores quiz responses into QuizResponse model."""
     try:
-        data = request.get_json(force=True) or {}
-        user_id = int(data.get("user_id") or 1)
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
 
         # Single question/answer or array of responses
         responses = data.get("responses", [])
+        if not isinstance(responses, list):
+            return jsonify({"success": False, "error": "responses must be a list."}), 400
         if "question" in data and "answer" in data:
             responses.append({"question": data["question"], "answer": data["answer"]})
 
         saved = []
         for r in responses:
+            if not isinstance(r, dict):
+                continue
             q = str(r.get("question", "")).strip()
             a = str(r.get("answer", "")).strip()
             if q and a:
@@ -465,14 +709,19 @@ def submit_quiz():
             "message": f"Stored {len(saved)} quiz responses",
             "responses": [r.to_dict() for r in saved]
         })
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({"success": False, "error": str(e)}), 500
+        logger.exception("Error storing quiz responses")
+        return jsonify({"success": False, "error": "Failed to store quiz responses."}), 500
 
 @app.route("/get-quiz-responses/<int:user_id>", methods=["GET"])
 @app.route("/api/get-quiz-responses/<int:user_id>", methods=["GET"])
+@jwt_required
 def get_quiz_responses(user_id):
     """Retrieves stored quiz responses for a specific user."""
+    auth_err = authorize_user_access(user_id)
+    if auth_err:
+        return auth_err
     try:
         responses = QuizResponse.query.filter_by(user_id=user_id).order_by(QuizResponse.id.desc()).all()
         return jsonify({
@@ -480,15 +729,20 @@ def get_quiz_responses(user_id):
             "user_id": user_id,
             "responses": [r.to_dict() for r in responses]
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error retrieving quiz responses")
+        return jsonify({"success": False, "error": "Failed to retrieve quiz responses."}), 500
 
 # ==================== ALERTS & SOS ROUTES ====================
 
 @app.route("/get-alerts/<int:user_id>", methods=["GET"])
 @app.route("/api/get-alerts/<int:user_id>", methods=["GET"])
+@jwt_required
 def get_alerts(user_id):
     """Fetches AI-generated alerts and emergency notifications for a specific user."""
+    auth_err = authorize_user_access(user_id)
+    if auth_err:
+        return auth_err
     try:
         alerts = Alert.query.filter_by(user_id=user_id).order_by(Alert.id.desc()).limit(20).all()
         return jsonify({
@@ -496,21 +750,27 @@ def get_alerts(user_id):
             "user_id": user_id,
             "alerts": [a.to_dict() for a in alerts]
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error retrieving alerts")
+        return jsonify({"success": False, "error": "Failed to retrieve alerts."}), 500
 
 @app.route("/api/sos/alert", methods=["POST"])
+@jwt_required
 def trigger_sos():
     try:
-        data = request.get_json(force=True) or {}
-        user_id = int(data.get("user_id") or 1)
-        patient_name = data.get("patient_name", "Alex Rivera")
-        
-        user = User.query.get(user_id)
-        contact = user.emergency_contact_phone if user else data.get("emergency_contact", "+1-555-0188")
-        
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
+
+        user = db.session.get(User, user_id)
+        if not user:
+            return jsonify({"success": False, "error": "User not found"}), 404
+        patient_name = str(data.get("patient_name") or user.name).strip()
+        contact = user.emergency_contact_phone
+
         message = f"CRITICAL RESPIRATORY DISTRESS SOS: Patient {patient_name} triggered Emergency SOS! Immediate medical assistance needed."
-        
+
         alert = Alert(user_id=user_id, message=message, timestamp=datetime.utcnow())
         db.session.add(alert)
         db.session.commit()
@@ -520,18 +780,23 @@ def trigger_sos():
             "message": "Emergency SOS broadcasted! SMS and alerts sent to designated emergency contact.",
             "emergency_contact": contact
         })
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({"success": False, "error": str(e)}), 500
+        logger.exception("Error triggering SOS")
+        return jsonify({"success": False, "error": "Failed to trigger SOS alert."}), 500
 
 # ==================== INHALER ROUTES ====================
 
 @app.route("/use-inhaler", methods=["POST"])
 @app.route("/api/inhaler/use", methods=["POST"])
+@jwt_required
 def inhaler_use():
     try:
-        data = request.get_json(force=True) or {}
-        user_id = int(data.get("user_id") or 1)
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
+
         with get_db_connection() as conn:
             conn.execute("INSERT INTO inhaler_usage (user_id, timestamp, dose_count) VALUES (?, ?, 1)",
                          (user_id, datetime.utcnow().isoformat()))
@@ -540,32 +805,43 @@ def inhaler_use():
             total = cur.fetchone()["total"] or 0
             conn.commit()
         return jsonify({"success": True, "total_doses": total, "message": "Inhaler dose logged successfully"})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error logging inhaler use")
+        return jsonify({"success": False, "error": "Failed to log inhaler dose."}), 500
 
 @app.route("/get-inhaler-usage/<int:user_id>", methods=["GET"])
 @app.route("/api/inhaler/count/<int:user_id>", methods=["GET"])
+@jwt_required
 def inhaler_count(user_id):
+    auth_err = authorize_user_access(user_id)
+    if auth_err:
+        return auth_err
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT SUM(dose_count) as total FROM inhaler_usage WHERE user_id = ?", (user_id,))
             total = cur.fetchone()["total"] or 0
         return jsonify({"success": True, "total_doses": total})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error retrieving inhaler count")
+        return jsonify({"success": False, "error": "Failed to retrieve inhaler usage."}), 500
 
 @app.route("/api/inhaler/reset", methods=["POST"])
+@jwt_required
 def inhaler_reset():
     try:
-        data = request.get_json(force=True) or {}
-        user_id = int(data.get("user_id") or 1)
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
+
         with get_db_connection() as conn:
             conn.execute("DELETE FROM inhaler_usage WHERE user_id = ?", (user_id,))
             conn.commit()
         return jsonify({"success": True, "total_doses": 0, "message": "Canister tracker calibrated for new inhaler"})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error resetting inhaler count")
+        return jsonify({"success": False, "error": "Failed to reset inhaler tracker."}), 500
 
 # ==================== LIVE ENVIRONMENTAL SYNC ====================
 
@@ -613,11 +889,14 @@ def build_recommendations(risk_level, score, symptoms_freq, aqi):
     return recs
 
 @app.route("/predict", methods=["POST"])
+@jwt_required
 def predict():
     try:
-        data = request.get_json(force=True)
-        patient_name = data.get("patient_name", "Anonymous Patient").strip()
-        user_id = int(data.get("user_id") or 1)
+        data = request.get_json(silent=True) or {}
+        user_id, auth_err = _resolve_authorized_user_id(data)
+        if auth_err:
+            return auth_err
+        patient_name = str(data.get("patient_name") or g.current_user.name or "Anonymous Patient").strip()
 
         # Parse inputs
         aqi = float(data.get("air_quality") or data.get("AQI", 80))
@@ -777,18 +1056,25 @@ def predict():
             "timestamp": ts
         })
 
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"success": False, "error": str(e)}), 500
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": "Invalid prediction input parameters."}), 400
+    except Exception:
+        logger.exception("Error running prediction")
+        return jsonify({"success": False, "error": "Prediction service encountered an internal error."}), 500
 
 @app.route("/send-data-to-ai/<int:user_id>", methods=["GET", "POST"])
 @app.route("/api/send-data-to-ai/<int:user_id>", methods=["GET", "POST"])
+@jwt_required
 def send_data_to_ai(user_id):
     """Takes stored SensorData & QuizResponse from DB for user_id and runs AI Risk Prediction."""
+    auth_err = authorize_user_access(user_id)
+    if auth_err:
+        return auth_err
     try:
-        user = User.query.get(user_id)
-        patient_name = user.name if user else "Alex Rivera"
+        user = db.session.get(User, user_id)
+        if not user:
+            return jsonify({"success": False, "error": "User not found"}), 404
+        patient_name = user.name
 
         latest_sensor = SensorData.query.filter_by(user_id=user_id).order_by(SensorData.id.desc()).first()
         latest_quiz = QuizResponse.query.filter_by(user_id=user_id).order_by(QuizResponse.id.desc()).all()
@@ -862,17 +1148,21 @@ def send_data_to_ai(user_id):
         df['clinical_risk_score'] = df['symptom_severity'] * 0.4 + df['exposure_score'] * 0.3 + df['night_score'] * 0.3
         df['env_risk_score'] = df['AQI_critical'] * 0.3 + df['AQI_unhealthy'] * 0.2 + df['PM25_high'] * 0.25 + (df['pollution_index'] / 500.0) * 0.25
 
-        df_encoded = pd.get_dummies(df, columns=review1_package['categorical_cols'], drop_first=True)
-        for col in review1_package['feature_columns']:
-            if col not in df_encoded.columns:
-                df_encoded[col] = 0
-        df_aligned = df_encoded[review1_package['feature_columns']]
-        X_scaled = review1_package['scaler'].transform(df_aligned)
+        if review1_package:
+            df_encoded = pd.get_dummies(df, columns=review1_package['categorical_cols'], drop_first=True)
+            for col in review1_package['feature_columns']:
+                if col not in df_encoded.columns:
+                    df_encoded[col] = 0
+            df_aligned = df_encoded[review1_package['feature_columns']]
+            X_scaled = review1_package['scaler'].transform(df_aligned)
 
-        prob_ens = review1_package['ensemble_model'].predict_proba(X_scaled)[0]
-        ens_score = float(prob_ens[2] * 1.0 + prob_ens[1] * 0.5)
-        pred_class_idx = int(np.argmax(prob_ens))
-        risk_level = review1_package['reverse_map'][pred_class_idx]
+            prob_ens = review1_package['ensemble_model'].predict_proba(X_scaled)[0]
+            ens_score = float(prob_ens[2] * 1.0 + prob_ens[1] * 0.5)
+            pred_class_idx = int(np.argmax(prob_ens))
+            risk_level = review1_package['reverse_map'][pred_class_idx]
+        else:
+            ens_score = 0.5
+            risk_level = "Medium"
 
         if ens_score >= 0.6:
             alert = Alert(user_id=user_id, message=f"Risk Score {ens_score*100:.1f}% exceeds 0.6 threshold. Follow safety protocol.", timestamp=datetime.utcnow())
@@ -888,13 +1178,16 @@ def send_data_to_ai(user_id):
             "sensor_synced": latest_sensor.to_dict() if latest_sensor else None,
             "recommendations": build_recommendations(risk_level, ens_score, symptoms_freq, aqi)
         })
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({"success": False, "error": str(e)}), 500
+        logger.exception("Error in send_data_to_ai")
+        return jsonify({"success": False, "error": "Failed to generate AI assessment."}), 500
 
 # ==================== ADMIN & TELEMETRY ROUTES ====================
 
 @app.route("/api/admin/overview", methods=["GET"])
+@jwt_required
+@roles_required("Admin")
 def admin_overview():
     try:
         total_users = User.query.count()
@@ -935,19 +1228,28 @@ def admin_overview():
             "recent_sensors": recent_sensors,
             "recent_alerts": recent_alerts
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error loading admin overview")
+        return jsonify({"success": False, "error": "Failed to load admin overview."}), 500
 
 @app.route("/api/recent", methods=["GET"])
+@jwt_required
 def api_recent():
     try:
         with get_db_connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT id, timestamp, score, risk_level, patient_name, symptoms, aqi FROM predictions ORDER BY id DESC LIMIT 10")
+            if g.current_user.role == "Admin":
+                cur.execute("SELECT id, timestamp, score, risk_level, patient_name, symptoms, aqi FROM predictions ORDER BY id DESC LIMIT 10")
+            else:
+                cur.execute(
+                    "SELECT id, timestamp, score, risk_level, patient_name, symptoms, aqi FROM predictions WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+                    (g.current_user.id,)
+                )
             rows = [dict(r) for r in cur.fetchall()]
         return jsonify({"success": True, "items": rows})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error fetching recent predictions")
+        return jsonify({"success": False, "error": "Failed to fetch recent predictions."}), 500
 
 @app.route("/api/stats", methods=["GET"])
 def api_stats():
@@ -962,8 +1264,9 @@ def api_stats():
             cur.execute("SELECT COUNT(*) as total FROM predictions")
             total = cur.fetchone()["total"]
         return jsonify({"success": True, "total": total, "distribution": counts})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error fetching prediction stats")
+        return jsonify({"success": False, "error": "Failed to fetch prediction stats."}), 500
 
 @app.route("/api/eda_data", methods=["GET"])
 def api_eda_data():
@@ -998,8 +1301,9 @@ def api_eda_data():
                 "sample_records": sample_records
             }
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Error loading EDA data")
+        return jsonify({"success": False, "error": "Failed to load EDA data."}), 500
 
 @app.route("/api/figures_list", methods=["GET"])
 def api_figures_list():
@@ -1014,6 +1318,29 @@ def api_figures_list():
 
 # Initialize DB on load (ensures tables exist when running with Gunicorn or direct python)
 init_db()
+
+
+@app.cli.command("set-password")
+def cli_set_password():
+    """Interactively set or update a password for an existing user account."""
+    import click
+    import getpass
+
+    identifier = click.prompt("User identifier (username, email, or phone_no)").strip()
+    user = _find_user_by_identifier(identifier)
+    if not user:
+        click.echo(f"Error: No user found matching '{identifier}'.", err=True)
+        raise SystemExit(1)
+
+    password = getpass.getpass("New password (min 8 chars, letters + numbers): ")
+    err = validate_password_strength(password)
+    if err:
+        click.echo(f"Error: {err}", err=True)
+        raise SystemExit(1)
+
+    user.password_hash = hash_password(password)
+    db.session.commit()
+    click.echo(f"Password updated for user id={user.id} ({user.name}).")
 
 # ==================== MAIN ====================
 

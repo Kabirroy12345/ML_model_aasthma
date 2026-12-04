@@ -2833,8 +2833,13 @@
   <!-- Authentication Modal -->
   <div id="auth-modal" class="modal-backdrop">
     <div class="modal-content">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem;">
-        <h4 id="auth-modal-title" style="font-size: 1.15rem; font-weight: 700;">Sign In to HridyaVayu</h4>
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+        <div>
+          <h4 id="auth-modal-title" style="font-size: 1.15rem; font-weight: 700;">Sign In to HridyaVayu</h4>
+          <span style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.7rem; font-weight: 600; color: #059669; margin-top: 2px;">
+            <i class="fa-solid fa-key"></i> JWT Bearer Auth (HS256) &bull; RBAC Protected
+          </span>
+        </div>
         <button type="button" style="background: none; border: none; font-size: 1.2rem; cursor: pointer; color: var(--text-muted);" onclick="closeAuthModal()">&times;</button>
       </div>
 
@@ -2854,9 +2859,16 @@
       </div>
 
       <form id="auth-form" onsubmit="handleAuthSubmit(event)">
+        <div id="auth-error-msg" style="display: none; background: #fef2f2; border: 1px solid #fecdd3; color: #b91c1c; border-radius: 8px; padding: 0.65rem 0.85rem; font-size: 0.8rem; margin-bottom: 0.9rem;"></div>
+
         <div class="form-group" style="margin-bottom: 0.85rem;">
-          <label class="form-label" id="label-username">Username or Phone</label>
-          <input type="text" id="auth-username" class="form-input" placeholder="e.g. demo_user" required />
+          <label class="form-label" id="label-username">Email, Username, or Phone</label>
+          <input type="text" id="auth-username" class="form-input" placeholder="e.g. demo_user or alex@example.com" required />
+        </div>
+
+        <div class="form-group" id="group-email" style="display: none; margin-bottom: 0.85rem;">
+          <label class="form-label">Email Address</label>
+          <input type="email" id="auth-email" class="form-input" placeholder="e.g. alex@example.com" />
         </div>
 
         <div class="form-group" id="group-name" style="display: none; margin-bottom: 0.85rem;">
@@ -2869,8 +2881,13 @@
           <input type="text" id="auth-phone" class="form-input" placeholder="+1-555-0143" />
         </div>
 
+        <div class="form-group" id="group-emergency-phone" style="display: none; margin-bottom: 0.85rem;">
+          <label class="form-label">Emergency Contact Phone (for Verification)</label>
+          <input type="text" id="auth-emergency-phone" class="form-input" placeholder="+1-555-0188" />
+        </div>
+
         <div class="form-group" style="margin-bottom: 1.25rem;">
-          <label class="form-label">Password</label>
+          <label class="form-label" id="label-password">Password</label>
           <input type="password" id="auth-password" class="form-input" placeholder="••••••••" required />
         </div>
 
@@ -2892,7 +2909,10 @@
 
   <!-- Script Logic -->
   <script>
-    let currentUser = JSON.parse(localStorage.getItem('hridyavayu_user')) || null;
+    // Migrate away from persistent localStorage user state to session-scoped JWT storage
+    localStorage.removeItem('hridyavayu_user');
+    let authToken = sessionStorage.getItem('hridyavayu_token') || null;
+    let currentUser = authToken ? JSON.parse(sessionStorage.getItem('hridyavayu_user') || 'null') : null;
     let authMode = 'login';
     let currentStep = 1;
     let pendingRedirect = null;
@@ -2901,6 +2921,61 @@
       AQI: 125, PM25: 48.5, NO2: 32.0, SO2: 18.0,
       CO2: 415.0, Temperature: 27.5, Humidity: 62.0
     };
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function decodeJwtPayload(token) {
+      try {
+        const part = token.split('.')[1];
+        if (!part) return null;
+        const base64 = part.replace(/-/g, '+').replace(/_/g, '/');
+        return JSON.parse(atob(base64));
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function setAuthSession(token, user) {
+      authToken = token;
+      currentUser = user;
+      sessionStorage.setItem('hridyavayu_token', token);
+      sessionStorage.setItem('hridyavayu_user', JSON.stringify(user));
+    }
+
+    function clearAuthSession() {
+      authToken = null;
+      currentUser = null;
+      sessionStorage.removeItem('hridyavayu_token');
+      sessionStorage.removeItem('hridyavayu_user');
+      localStorage.removeItem('hridyavayu_user');
+    }
+
+    async function authFetch(url, options = {}) {
+      const headers = { ...(options.headers || {}) };
+      if (authToken) {
+        headers['Authorization'] = `Bearer ${authToken}`;
+      }
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 401) {
+        clearAuthSession();
+        updateAuthUi();
+        totalDosesUsed = 0;
+        updateCanisterDisplay();
+        switchView('landing');
+        openAuthModal('login');
+        showAuthError('Your JWT session expired or requires authentication. Please sign in.');
+      } else if (res.status === 403) {
+        console.warn('Access forbidden (403) for', url);
+      }
+      return res;
+    }
 
     function navigateToLanding() {
       switchView('landing');
@@ -2931,7 +3006,7 @@
 
     function handleProtectedPortalAccess(portalType) {
       if (portalType === 'user') {
-        if (!currentUser) {
+        if (!currentUser || !authToken) {
           pendingRedirect = 'user';
           openAuthModal('login', 'User');
           return;
@@ -2939,9 +3014,13 @@
         switchView('user');
         setStep(1);
       } else if (portalType === 'admin') {
-        if (!currentUser || currentUser.role !== 'Admin') {
+        if (!currentUser || !authToken) {
           pendingRedirect = 'admin';
           openAuthModal('login', 'Admin');
+          return;
+        }
+        if (currentUser.role !== 'Admin') {
+          alert('Physician/Admin JWT role is required to access the Physician Console.');
           return;
         }
         switchView('admin');
@@ -3191,9 +3270,10 @@
     }
 
     async function syncSensorDataToBackend() {
+      if (!authToken || !currentUser) return;
       try {
-        const userId = (currentUser && currentUser.id) ? currentUser.id : 1;
-        await fetch('/upload-sensor-data', {
+        const userId = currentUser.id;
+        await authFetch('/upload-sensor-data', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3211,8 +3291,12 @@
     }
 
     async function runHridyaVayuPrediction() {
-      const patientName = document.getElementById('patient-name').value || "Alex Rivera";
-      const userId = currentUser ? currentUser.id : 1;
+      if (!authToken || !currentUser) {
+        handleProtectedPortalAccess('user');
+        return;
+      }
+      const patientName = document.getElementById('patient-name').value || currentUser.name || "Alex Rivera";
+      const userId = currentUser.id;
       const symptomsFreq = document.getElementById('symptoms-freq').value;
       const nightDiff = document.getElementById('night-diff').value;
       const triggers = document.getElementById('triggers-input').value;
@@ -3220,7 +3304,7 @@
       const weatherSens = document.getElementById('weather-input').value;
 
       try {
-        fetch('/submit-quiz', {
+        authFetch('/submit-quiz', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3254,7 +3338,7 @@
       };
 
       try {
-        const res = await fetch('/predict', {
+        const res = await authFetch('/predict', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -3368,9 +3452,9 @@
 
     // Dynamic Canister Tracker Refresh on Login / Session Load
     async function refreshInhalerTracker() {
-      if (!currentUser) return;
+      if (!currentUser || !authToken) return;
       try {
-        const res = await fetch(`/api/inhaler/count/${currentUser.id}`);
+        const res = await authFetch(`/api/inhaler/count/${currentUser.id}`);
         const data = await res.json();
         if (data.success) {
           totalDosesUsed = Number(data.total_doses || 0);
@@ -3402,13 +3486,13 @@
     }
 
     async function logInhalerDose() {
-      if (!currentUser) {
+      if (!currentUser || !authToken) {
         handleProtectedPortalAccess('user');
         return;
       }
 
       try {
-        const res = await fetch('/api/inhaler/use', {
+        const res = await authFetch('/api/inhaler/use', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ user_id: currentUser.id })
@@ -3418,19 +3502,20 @@
           totalDosesUsed = Number(data.total_doses || (totalDosesUsed + 1));
           updateCanisterDisplay();
           alert(`Inhaler dose recorded for ${currentUser.name || currentUser.full_name}. Canister capacity updated.`);
+        } else {
+          alert(data.error || 'Could not log inhaler dose.');
         }
       } catch (err) {
-        totalDosesUsed += 1;
-        updateCanisterDisplay();
+        alert('Connection error while logging inhaler dose.');
       }
     }
 
     async function resetInhalerCanister() {
-      if (!currentUser) return;
+      if (!currentUser || !authToken) return;
       if (!confirm("Reset canister tracker for a new inhaler (200 full doses)?")) return;
 
       try {
-        const res = await fetch('/api/inhaler/reset', {
+        const res = await authFetch('/api/inhaler/reset', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ user_id: currentUser.id })
@@ -3440,39 +3525,49 @@
           totalDosesUsed = 0;
           updateCanisterDisplay();
           alert("Canister tracker calibrated. Fresh 200 doses registered.");
+        } else {
+          alert(data.error || 'Could not reset canister tracker.');
         }
       } catch (err) {
-        totalDosesUsed = 0;
-        updateCanisterDisplay();
+        alert('Connection error while resetting canister tracker.');
       }
     }
 
     function triggerEmergencySos() {
-      const patientName = currentUser ? (currentUser.name || currentUser.full_name) : "Alex Rivera";
+      if (!currentUser || !authToken) {
+        handleProtectedPortalAccess('user');
+        return;
+      }
+      const patientName = currentUser.name || currentUser.full_name || "Patient";
       if (!confirm(`Broadcast emergency respiratory distress SOS alert for ${patientName}?`)) return;
 
-      const userId = currentUser ? currentUser.id : 1;
-      fetch('/api/sos/alert', {
+      authFetch('/api/sos/alert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: userId, patient_name: patientName })
+        body: JSON.stringify({ user_id: currentUser.id, patient_name: patientName })
       })
       .then(res => res.json())
-      .then(() => {
-        alert("EMERGENCY SOS BROADCASTED: Designated emergency contacts and clinical dispatch notified.");
+      .then(data => {
+        if (data.success) {
+          alert("EMERGENCY SOS BROADCASTED: Designated emergency contacts and clinical dispatch notified.");
+        } else {
+          alert("SOS dispatch failed: " + (data.error || "Unauthorized"));
+        }
       })
       .catch(() => {
-        alert("Emergency dispatch alert logged locally.");
+        alert("Connection error while broadcasting SOS alert.");
       });
     }
 
     async function loadAdminData() {
+      if (!currentUser || !authToken || currentUser.role !== 'Admin') return;
       try {
-        const res = await fetch('/api/admin/overview');
+        const res = await authFetch('/api/admin/overview');
+        if (!res.ok) return;
         const json = await res.json();
         if (json.success) {
           const s = json.stats || {};
-          document.getElementById('admin-stat-users').innerText = s.total_users || '3';
+          document.getElementById('admin-stat-users').innerText = s.total_users || '0';
           document.getElementById('admin-stat-sensors').innerText = s.total_sensors || '0';
           document.getElementById('admin-stat-predictions').innerText = s.total_predictions || '0';
           document.getElementById('admin-stat-avg-risk').innerText = (s.avg_risk || 0.0).toFixed(2);
@@ -3485,12 +3580,12 @@
           } else {
             recs.forEach(r => {
               const tr = document.createElement('tr');
-              const dateStr = r.timestamp ? r.timestamp.split('T')[0] : 'Today';
+              const dateStr = escapeHtml(r.timestamp ? r.timestamp.split('T')[0] : 'Today');
               const lvlColor = (r.risk_level === 'High') ? '#dc2626' : ((r.risk_level === 'Medium') ? '#d97706' : '#059669');
               tr.innerHTML = `
                 <td>${dateStr}</td>
-                <td><strong>${r.patient_name || 'Patient'}</strong></td>
-                <td><span style="color: ${lvlColor}; font-weight: 700;">${r.risk_level}</span></td>
+                <td><strong>${escapeHtml(r.patient_name || 'Patient')}</strong></td>
+                <td><span style="color: ${lvlColor}; font-weight: 700;">${escapeHtml(r.risk_level)}</span></td>
                 <td style="font-family: 'JetBrains Mono'; font-weight: 700;">${Number(r.score || 0).toFixed(2)}</td>
                 <td style="font-family: 'JetBrains Mono';">${Number(r.baseline_score || 0).toFixed(2)}</td>
                 <td style="font-family: 'JetBrains Mono';">${Number(r.rf_score || 0).toFixed(2)}</td>
@@ -3570,64 +3665,133 @@
       }
     }
 
+    function showAuthError(msg) {
+      const errBox = document.getElementById('auth-error-msg');
+      if (!errBox) return;
+      if (msg) {
+        errBox.textContent = msg;
+        errBox.style.display = 'block';
+      } else {
+        errBox.textContent = '';
+        errBox.style.display = 'none';
+      }
+    }
+
     function openAuthModal(mode = 'login', targetRole = 'User') {
       authMode = mode;
+      showAuthError('');
       document.getElementById('auth-modal').style.display = 'flex';
       setAuthMode(mode);
     }
 
     function closeAuthModal() {
+      showAuthError('');
       document.getElementById('auth-modal').style.display = 'none';
     }
 
     function setAuthMode(mode) {
       authMode = mode;
+      showAuthError('');
       const tabLogin = document.getElementById('tab-login');
       const tabSignup = document.getElementById('tab-signup');
+      const grpEmail = document.getElementById('group-email');
       const grpName = document.getElementById('group-name');
       const grpPhone = document.getElementById('group-phone');
+      const grpEmergPhone = document.getElementById('group-emergency-phone');
+      const lblUser = document.getElementById('label-username');
+      const lblPass = document.getElementById('label-password');
+      const phoneInput = document.getElementById('auth-phone');
+      const emergInput = document.getElementById('auth-emergency-phone');
       const btnSubmit = document.getElementById('btn-auth-submit');
       const title = document.getElementById('auth-modal-title');
 
       if (mode === 'signup') {
         tabSignup.classList.add('active');
         tabLogin.classList.remove('active');
+        grpEmail.style.display = 'flex';
         grpName.style.display = 'flex';
         grpPhone.style.display = 'flex';
+        grpEmergPhone.style.display = 'none';
+        phoneInput.required = true;
+        emergInput.required = false;
+        lblUser.innerText = 'Username';
+        lblPass.innerText = 'Password (min 8 chars, letters + numbers)';
         btnSubmit.innerText = 'Register Patient';
         title.innerText = 'Register Patient Account';
+      } else if (mode === 'setup') {
+        tabLogin.classList.remove('active');
+        tabSignup.classList.remove('active');
+        grpEmail.style.display = 'none';
+        grpName.style.display = 'none';
+        grpPhone.style.display = 'flex';
+        grpEmergPhone.style.display = 'flex';
+        phoneInput.required = true;
+        emergInput.required = true;
+        lblUser.innerText = 'Account Username or Phone';
+        lblPass.innerText = 'New Password (min 8 chars, letters + numbers)';
+        btnSubmit.innerText = 'Verify Identity & Set Password';
+        title.innerText = 'Complete Legacy Account Setup';
       } else {
         tabLogin.classList.add('active');
         tabSignup.classList.remove('active');
+        grpEmail.style.display = 'none';
         grpName.style.display = 'none';
         grpPhone.style.display = 'none';
+        grpEmergPhone.style.display = 'none';
+        phoneInput.required = false;
+        emergInput.required = false;
+        lblUser.innerText = 'Email, Username, or Phone';
+        lblPass.innerText = 'Password';
         btnSubmit.innerText = 'Sign In';
         title.innerText = 'Sign In to HridyaVayu';
       }
     }
 
     function quickLoginDemo(role) {
-      if (role === 'Admin') {
-        document.getElementById('auth-username').value = 'demo_admin';
-        document.getElementById('auth-password').value = 'admin123';
-      } else {
-        document.getElementById('auth-username').value = 'demo_user';
-        document.getElementById('auth-password').value = 'demo123';
+      if (window.HRIDYAVAYU_STATIC_MODE && window.HridyaVayuEngine && window.HridyaVayuEngine.demoCredentials) {
+        const creds = window.HridyaVayuEngine.demoCredentials(role);
+        setAuthMode('login');
+        document.getElementById('auth-username').value = creds.identifier;
+        document.getElementById('auth-password').value = creds.password;
+        handleAuthSubmit(new Event('submit'));
+        return;
       }
-      handleAuthSubmit(new Event('submit'));
+      openAuthModal('login', role);
+      document.getElementById('auth-username').value = (role === 'Admin') ? 'demo_admin' : 'demo_user';
+      document.getElementById('auth-password').value = '';
+      document.getElementById('auth-password').focus();
+      showAuthError(
+        'Enter the password configured for this demo account (or click Sign Up to register a new patient account).'
+      );
     }
 
     async function handleAuthSubmit(e) {
       if (e) e.preventDefault();
-      const username = document.getElementById('auth-username').value;
-      const endpoint = (authMode === 'signup') ? '/api/auth/signup' : '/api/auth/login';
+      showAuthError('');
+      const username = document.getElementById('auth-username').value.trim();
+      const password = document.getElementById('auth-password').value;
 
-      const payload = {
-        username: username,
-        password: document.getElementById('auth-password').value,
-        full_name: document.getElementById('auth-name').value || username,
-        phone_no: document.getElementById('auth-phone').value || '+1-555-0143'
-      };
+      let endpoint = '/api/auth/login';
+      let payload = { identifier: username, password: password };
+
+      if (authMode === 'signup') {
+        endpoint = '/api/auth/signup';
+        payload = {
+          username: username,
+          email: document.getElementById('auth-email').value.trim() || null,
+          password: password,
+          full_name: document.getElementById('auth-name').value.trim() || username,
+          phone_no: document.getElementById('auth-phone').value.trim()
+        };
+      } else if (authMode === 'setup') {
+        endpoint = '/api/auth/setup-password';
+        payload = {
+          identifier: username,
+          phone_no: document.getElementById('auth-phone').value.trim(),
+          emergency_contact_phone: document.getElementById('auth-emergency-phone').value.trim(),
+          new_password: password
+        };
+      }
 
       try {
         const res = await fetch(endpoint, {
@@ -3636,9 +3800,8 @@
           body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.success && json.user) {
-          currentUser = json.user;
-          localStorage.setItem('hridyavayu_user', JSON.stringify(currentUser));
+        if (json.success && json.user && json.access_token) {
+          setAuthSession(json.access_token, json.user);
           updateAuthUi();
           closeAuthModal();
 
@@ -3654,11 +3817,16 @@
             pendingRedirect = null;
             switchView('admin');
           }
+        } else if (json.code === 'password_setup_required') {
+          setAuthMode('setup');
+          showAuthError(
+            'This existing account does not have a password yet. Verify your phone and emergency contact phone to set one.'
+          );
         } else {
-          alert("Authentication failed: " + (json.error || "Please verify credentials"));
+          showAuthError(json.error || "Please verify your credentials.");
         }
       } catch (err) {
-        alert("Connection error during login: " + err.message);
+        showAuthError("Connection error during authentication: " + err.message);
       }
     }
 
@@ -3670,14 +3838,19 @@
       const mobileLockUser = document.getElementById('mobile-lock-user');
       const mobileLockAdmin = document.getElementById('mobile-lock-admin');
 
-      if (currentUser) {
+      if (currentUser && authToken) {
         const isDoctor = (currentUser.role === 'Admin');
-        const displayName = currentUser.name || currentUser.full_name || (isDoctor ? "Dr. Sarah Mitchell, MD" : "Alex Rivera");
+        const rawName = currentUser.name || currentUser.full_name || (isDoctor ? "Dr. Sarah Mitchell, MD" : "Alex Rivera");
+        const displayName = escapeHtml(rawName);
+        const firstName = escapeHtml(rawName.split(' ')[0]);
         const roleLabel = isDoctor ? "Attending Physician" : "Verified Patient";
         const roleClass = isDoctor ? "role-doctor" : "role-patient";
         const avatarClass = isDoctor ? "avatar-doctor" : "avatar-patient";
         const roleIcon = isDoctor ? "fa-solid fa-stethoscope" : "fa-solid fa-shield-heart";
         const avatarIcon = isDoctor ? "fa-solid fa-user-doctor" : "fa-solid fa-user";
+        const jwtPayload = decodeJwtPayload(authToken);
+        const minsLeft = jwtPayload && jwtPayload.exp ? Math.max(1, Math.round((jwtPayload.exp * 1000 - Date.now()) / 60000)) : 60;
+        const jwtBadgeText = `JWT HS256 • ${escapeHtml(currentUser.role)} • ${minsLeft}m left`;
 
         // Update nav locks
         if (lockUser) lockUser.style.display = 'none';
@@ -3689,13 +3862,13 @@
         if (container) {
           container.innerHTML = `
             <div class="hdrop" id="profile-dropdown">
-              <button type="button" class="profile-chip" onclick="toggleDropdown('profile-dropdown')" title="Account settings">
+              <button type="button" class="profile-chip" onclick="toggleDropdown('profile-dropdown')" title="Account settings & JWT session">
                 <div class="user-avatar-badge ${avatarClass}" style="width: 34px; height: 34px; font-size: 0.95rem;">
                   <i class="${avatarIcon}"></i>
-                  <span class="online-indicator" title="Connected to HridyaVayu Cloud"></span>
+                  <span class="online-indicator" title="JWT Authenticated Session"></span>
                 </div>
                 <div style="display: flex; flex-direction: column; text-align: left; line-height: 1.15;">
-                  <span style="font-size: 0.82rem; font-weight: 700; color: var(--text-main);">${displayName.split(' ')[0]}</span>
+                  <span style="font-size: 0.82rem; font-weight: 700; color: var(--text-main);">${firstName}</span>
                   <span style="font-size: 0.65rem; color: var(--text-muted); font-weight: 600;">${roleLabel}</span>
                 </div>
                 <i class="fa-solid fa-chevron-down chev" style="font-size: 0.65rem; color: var(--text-light); margin-left: 0.15rem;"></i>
@@ -3708,6 +3881,9 @@
                   <div>
                     <strong style="font-size: 0.86rem; color: var(--text-main);">${displayName}</strong>
                     <span class="user-role-badge ${roleClass}"><i class="${roleIcon}"></i> ${roleLabel}</span>
+                    <div style="font-size: 0.64rem; font-family: 'JetBrains Mono', monospace; color: #059669; margin-top: 3px;">
+                      <i class="fa-solid fa-key"></i> ${jwtBadgeText}
+                    </div>
                   </div>
                 </div>
                 <div class="hdrop-divider"></div>
@@ -3722,7 +3898,7 @@
                   <div class="ico"><i class="fa-solid fa-arrows-rotate"></i></div>
                   <div>
                     <strong>Switch to ${isDoctor ? 'Patient Demo' : 'Physician Demo'}</strong>
-                    <small>Toggle simulated role</small>
+                    <small>Switch authenticated JWT role</small>
                   </div>
                 </button>
                 <div class="hdrop-divider"></div>
@@ -3730,7 +3906,7 @@
                   <div class="ico" style="background: #fef2f2; color: #dc2626;"><i class="fa-solid fa-arrow-right-from-bracket"></i></div>
                   <div>
                     <strong>Sign Out</strong>
-                    <small>End session on this device</small>
+                    <small>Revoke JWT session on this device</small>
                   </div>
                 </button>
               </div>
@@ -3785,14 +3961,14 @@
                   <div class="ico"><i class="fa-solid fa-user"></i></div>
                   <div>
                     <strong>Alex Rivera</strong>
-                    <small>Verified Patient &bull; Moderate Risk</small>
+                    <small>Verified Patient &bull; JWT Role: User</small>
                   </div>
                 </button>
                 <button type="button" class="hdrop-item" onclick="quickLoginDemo('Admin'); closeAllDropdowns();">
                   <div class="ico" style="background: #ecfdf5; color: #059669;"><i class="fa-solid fa-user-doctor"></i></div>
                   <div>
                     <strong>Dr. Sarah Mitchell, MD</strong>
-                    <small>Attending Pulmonologist &bull; Full EHR</small>
+                    <small>Attending Pulmonologist &bull; JWT Role: Admin</small>
                   </div>
                 </button>
               </div>
@@ -3827,20 +4003,37 @@
       }
     }
 
-    function logout() {
-      currentUser = null;
-      localStorage.removeItem('hridyavayu_user');
+    async function logout() {
+      if (authToken) {
+        try {
+          await fetch('/api/auth/logout', {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${authToken}` }
+          });
+        } catch (e) {}
+      }
+      clearAuthSession();
       updateAuthUi();
       totalDosesUsed = 0;
       updateCanisterDisplay();
       switchView('landing');
     }
 
-    // Initialize on load
-    window.addEventListener('DOMContentLoaded', () => {
+    // Initialize on load and validate stored JWT session with backend
+    window.addEventListener('DOMContentLoaded', async () => {
       updateAuthUi();
-      if (currentUser) {
-        refreshInhalerTracker();
+      if (authToken) {
+        try {
+          const res = await authFetch('/api/auth/me');
+          if (res.ok) {
+            const json = await res.json();
+            if (json.success && json.user) {
+              setAuthSession(authToken, json.user);
+              updateAuthUi();
+              refreshInhalerTracker();
+            }
+          }
+        } catch (e) {}
       }
     });
   </script>
